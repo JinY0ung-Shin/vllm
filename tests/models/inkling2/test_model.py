@@ -323,6 +323,67 @@ def test_tiny_model_generates(
         assert 0 <= accepted <= drafted
 
 
+def _batch_sharding_state(worker) -> tuple[bool, bool, bool, bool]:
+    runner = worker.model_runner
+    speculator = runner.speculator
+    return (
+        runner.batch_sharder is not None,
+        speculator.draft_logits.row_mapping is not None,
+        speculator._sharded_sequential_comm is not None,
+        not speculator.model.model.markov_head.vocab_parallel,
+    )
+
+
+def test_tiny_model_batch_sharded_sampling(tmp_path, enable_pickle):
+    """At TP=2, batch-sharded sampling shards the target logits, the DSpark
+    draft logits cache and the Markov chain, and decodes with probabilistic
+    drafts, more requests than ranks and CUDA graphs."""
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("needs 2 GPUs")
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    llm = LLM(
+        speculative_config={
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "probabilistic",
+        },
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        tensor_parallel_size=2,
+        enable_batch_sharded_sampling=True,
+        gpu_memory_utilization=0.1,
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        max_num_seqs=4,
+        limit_mm_per_prompt={"image": 0},
+        disable_log_stats=False,
+    )
+    states = llm.llm_engine.collective_rpc(_batch_sharding_state)
+    assert [list(state) for state in states] == [[True] * 4] * 2
+    # Three requests: one rank owns two, the other one and a padding slot.
+    prompts = [list(range(2, 300)), [5, 5, 5], [7, 8, 9]]
+    outputs = llm.generate(
+        [{"prompt_token_ids": p} for p in prompts],
+        SamplingParams(
+            max_tokens=24, temperature=1.0, seed=0, ignore_eos=True, detokenize=False
+        ),
+    )
+    for output in outputs:
+        token_ids = output.outputs[0].token_ids
+        assert len(token_ids) == 24
+        assert all(0 <= t < 1000 for t in token_ids)
+    from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
+
+    metrics = llm.get_metrics()
+    drafted = get_spec_decode_metric_value(metrics, "vllm:spec_decode_num_draft_tokens")
+    accepted = get_spec_decode_metric_value(
+        metrics, "vllm:spec_decode_num_accepted_tokens"
+    )
+    assert 0 <= accepted <= drafted and drafted > 0
+
+
 def _record_moe_routing(model: torch.nn.Module) -> None:
     """Redraw the routers (dummy weights route every token alike) and the
     loop message controllers (dummy ones leave every pass alike), then
@@ -536,3 +597,55 @@ def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, token
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_local_logits_reassemble_logits(tmp_path, dist_init, tp_size):
+    """Batch-sharded sampling concatenates the TP ranks' `compute_logits_local`
+    vocab shards and drops the padded vocabulary: simulated shards rebuild
+    the softcapped FP32 `compute_logits`."""
+    from torch import nn
+
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.models.inkling2.nvidia.model import (
+        Inkling2ForConditionalGeneration,
+        Inkling2LogitsProcessor,
+    )
+
+    def model(num_rows: int) -> Inkling2ForConditionalGeneration:
+        cls = Inkling2ForConditionalGeneration
+        m = cls.__new__(cls)  # type: ignore[type-abstract]
+        nn.Module.__init__(m)
+        m.lm_head = ParallelLMHead(num_rows, 512, params_dtype=torch.bfloat16)
+        m.logits_processor = Inkling2LogitsProcessor(
+            1024, org_vocab_size=1000, soft_cap=3.0
+        )
+        return m
+
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            max_model_len=2048,
+        )
+    )
+    torch.manual_seed(0)
+    width = 1024 // tp_size
+    with set_current_vllm_config(config), torch.device("cuda"):
+        full = model(1024)
+        full.lm_head.weight.data.normal_(std=0.2)
+        x = torch.randn(8, 512).bfloat16()
+        expected = full.compute_logits(x)
+        shards = []
+        for rank in range(tp_size):
+            shard = model(width)
+            shard.lm_head.weight.data.copy_(full.lm_head.weight[rank * width :][:width])
+            shards.append(shard.compute_logits_local(x))
+    actual = torch.cat(shards, dim=-1)[:, :1000]
+    assert actual.dtype == torch.float32 and actual.abs().max() <= 3.0
+    # Per-shard GEMMs may pick other kernels: FP32 accumulation-order noise.
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)

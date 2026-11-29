@@ -343,22 +343,33 @@ class Inkling2MarkovHead(nn.Module):
         self.fold_weight: torch.Tensor | None = None
         self.fold_bias: torch.Tensor | None = None
         self.rnn_bias: torch.Tensor | None = None
+        # Whether the fold, and so each step's bias, covers only this TP rank's
+        # vocab shard. A batch-sharded Markov chain folds the whole vocabulary.
+        self.vocab_parallel = True
 
     @torch.no_grad()
     def fold(self, lm_head_weight: torch.Tensor) -> None:
-        """Fold `hidden_out` into the (TP-local) LM head rows in fp64. Later
-        calls refill the same tensors, which CUDA graphs keep pointing at."""
+        """Fold `hidden_out` into the TP-local LM head rows in fp64, then
+        all-gather them unless `vocab_parallel`. Later calls refill the same
+        tensors, which CUDA graphs keep pointing at."""
         projection = self.hidden_out.weight.double()
         bias = self.hidden_out.bias.double()
         num_rows = lm_head_weight.shape[0]
-        if self.fold_weight is None or self.fold_bias is None:
-            self.fold_weight = lm_head_weight.new_empty((num_rows, self.markov_rank))
-            self.fold_bias = lm_head_weight.new_empty((num_rows,))
+        # [weight | bias] columns, so that one all-gather moves both.
+        local = lm_head_weight.new_empty((num_rows, self.markov_rank + 1))
         for start in range(0, num_rows, 4096):
             rows = slice(start, start + 4096)
             head = lm_head_weight[rows].double()
-            self.fold_weight[rows].copy_(head @ projection)
-            self.fold_bias[rows].copy_(head @ bias)
+            local[rows, :-1].copy_(head @ projection)
+            local[rows, -1].copy_(head @ bias)
+        if not self.vocab_parallel:
+            local = tensor_model_parallel_all_gather(local, dim=0)
+        if self.fold_weight is None or self.fold_weight.shape[0] != local.shape[0]:
+            self.fold_weight = local.new_empty((local.shape[0], self.markov_rank))
+            self.fold_bias = local.new_empty((local.shape[0],))
+        assert self.fold_bias is not None
+        self.fold_weight.copy_(local[:, :-1])
+        self.fold_bias.copy_(local[:, -1])
 
     def context(self, hidden: torch.Tensor, f_rnn: torch.Tensor) -> torch.Tensor:
         """fp32 `rnn_proj` bias plus its `[hidden, f_rnn]` term for the
@@ -376,7 +387,8 @@ class Inkling2MarkovHead(nn.Module):
     def step(
         self, state: torch.Tensor, prev_tokens: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """One recurrence step; returns the new state and the TP-local bias."""
+        """One recurrence step; returns the new state and the bias, over the
+        fold's vocabulary."""
         assert self.fold_weight is not None and self.fold_bias is not None
         inputs = torch.cat([state, self.markov_w1(prev_tokens)], dim=-1)
         weight = self.rnn_proj.weight[:, : 2 * self.markov_rank]
@@ -507,6 +519,13 @@ class Inkling2DSparkModel(nn.Module):
             torch.softmax(self.model.fuse_weight.float(), dim=-1)
         )
 
+    @torch.no_grad()
+    def fold_full_vocab(self) -> None:
+        """Fold the whole vocabulary into the Markov head, for a batch-sharded
+        chain whose ranks each sample full-vocab rows of their own requests."""
+        self.model.markov_head.vocab_parallel = False
+        self.refresh_derived_weights()
+
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
 
@@ -541,7 +560,7 @@ class Inkling2DSparkModel(nn.Module):
     ) -> torch.Tensor:
         return self.model(input_ids, positions)
 
-    def compute_base_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """TP-local bf16 base logits (bf16 GEMM, as the reference)."""
         assert self.lm_head is not None
         return linear(hidden_states, self.lm_head.weight)
@@ -549,15 +568,18 @@ class Inkling2DSparkModel(nn.Module):
     def markov_step(
         self, state: torch.Tensor, prev_tokens: torch.Tensor, context: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Advance the recurrent head; return the state and TP-local bias."""
+        """Advance the recurrent head; return the state and the bias, over the
+        head's vocabulary (TP-local while `vocab_parallel`)."""
         return self.model.markov_head.step(state, prev_tokens, context)
 
     def markov_logits(
         self, base_logits: torch.Tensor, bias: torch.Tensor
     ) -> torch.Tensor:
-        """Full-vocab softcapped logits."""
+        """Full-vocab softcapped logits from base logits over the Markov head's
+        vocabulary."""
         logits = add_softcap(base_logits, bias, self.config.final_logit_softcapping)
-        logits = tensor_model_parallel_all_gather(logits)
+        if self.model.markov_head.vocab_parallel:
+            logits = tensor_model_parallel_all_gather(logits)
         return logits[:, : self.config.vocab_size]
 
     def markov_argmax(

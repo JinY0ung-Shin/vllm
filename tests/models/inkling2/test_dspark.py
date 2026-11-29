@@ -4,6 +4,7 @@
 implementation."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -90,6 +91,151 @@ def test_markov_head_fold_and_softcapped_logits(dist_init, default_vllm_config):
     new_state, latent = markov_gate(raw, state)
     assert torch.equal(new_state, gate * state + (1.0 - gate) * torch.tanh(cand_raw))
     assert torch.equal(latent, torch.tanh(out_raw))
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_sharded_markov_chain_matches_replicated(
+    dist_init, default_vllm_config, tp_size, probabilistic
+):
+    """Under batch-sharded sampling each TP rank (simulated in process) runs
+    the Markov chain of the requests it owns: together they draft the
+    replicated chain's tokens, and each owner caches its requests' draft
+    logits. Integer operands and single-term recurrent and fold products
+    keep every GEMM exact, so the smaller per-rank GEMMs compare bitwise."""
+    from torch import nn
+
+    from vllm.distributed import parallel_state
+    from vllm.models.inkling2 import speculator as inkling2_speculator
+    from vllm.models.inkling2.nvidia.dspark import Inkling2DSparkModel
+    from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+    g = torch.Generator().manual_seed(855)
+    width, rank, vocab, padded_vocab = 128, 32, 1000, 1024
+    n_spec, block, num_reqs, max_num_reqs = 7, 8, 7, 16
+
+    def ints(*shape, low=-2, high=3):
+        return torch.randint(low, high, shape, generator=g).bfloat16().to(DEVICE)
+
+    def one_hot_rows(rows, cols, scale):
+        signs = torch.randint(0, 2, (rows, 1), generator=g) * 2 - 1
+        cols_ = torch.randint(0, cols, (rows,), generator=g)
+        return (torch.eye(cols)[cols_] * signs * scale).bfloat16().to(DEVICE)
+
+    config = SimpleNamespace(
+        hidden_size=width,
+        markov_rank=rank,
+        padded_vocab_size=padded_vocab,
+        vocab_size=vocab,
+        rms_norm_eps=1e-6,
+        final_logit_softcapping=30.0,
+    )
+    with torch.device(DEVICE):
+        head = Inkling2MarkovHead(config).bfloat16()
+    head.markov_w1.weight.data = torch.randn(padded_vocab, rank, generator=g).to(
+        DEVICE, torch.bfloat16
+    )
+    head.rnn_proj.weight.data = torch.cat(
+        [one_hot_rows(3 * rank, 2 * rank, 0.5), ints(3 * rank, 2 * width) / 16], 1
+    )
+    head.rnn_bias = ints(3 * rank).float() / 4
+    head.fold_weight = one_hot_rows(padded_vocab, rank, 1.0)
+    head.fold_bias = torch.randn(padded_vocab, generator=g).to(DEVICE, torch.bfloat16)
+    model = Inkling2DSparkModel.__new__(Inkling2DSparkModel)
+    nn.Module.__init__(model)
+    model.config = config
+    model.model = SimpleNamespace(markov_head=head)
+    model.lm_head = SimpleNamespace(
+        weight=ints(padded_vocab, width, low=-1, high=2) / 16
+    )
+
+    # Batch position i is request slot slots[i], whose block starts at token
+    # i * block with its anchor; the masks sample the block's next tokens.
+    slots_np = torch.randperm(max_num_reqs, generator=g)[:num_reqs].numpy()
+    slots = torch.from_numpy(slots_np).to(DEVICE)
+    head_hidden = ints(num_reqs * block, width)
+    sample_rows = torch.arange(num_reqs * n_spec, device=DEVICE)
+    input_ids = torch.randint(0, vocab, (num_reqs * block,), generator=g).to(DEVICE)
+    f_rnn = ints(max_num_reqs, width)
+    seeds = torch.randint(0, 2**31, (max_num_reqs,), generator=g).to(DEVICE)
+
+    def speculator(sharded, comm=None):
+        spec = Inkling2DSparkSpeculator.__new__(Inkling2DSparkSpeculator)
+        spec.model = model
+        spec.device = torch.device(DEVICE)
+        spec.num_speculative_steps = n_spec
+        spec._step_cols = torch.arange(n_spec, dtype=torch.int32, device=DEVICE)
+        spec._anchor_idx = torch.arange(max_num_reqs, device=DEVICE) * block
+        spec.sample_indices = sample_rows // n_spec * block + sample_rows % n_spec + 1
+        spec.sample_pos = 100 * (sample_rows // n_spec) + sample_rows % n_spec + 1
+        spec.sample_idx_mapping = slots.repeat_interleave(n_spec)
+        spec.input_buffers = SimpleNamespace(input_ids=input_ids)
+        spec.f_rnn = f_rnn
+        spec.temperature = torch.ones(max_num_reqs, device=DEVICE)
+        spec.seeds = seeds
+        spec.draft_tokens = torch.zeros(
+            max_num_reqs, n_spec, dtype=torch.int64, device=DEVICE
+        )
+        spec.draft_logits = None
+        if probabilistic:
+            spec.draft_logits = DraftLogitsCache(
+                max_num_reqs,
+                n_spec,
+                vocab,
+                dtype=torch.bfloat16,
+                fill=0.0,
+                device=DEVICE,
+                sharded=sharded,
+            )
+            spec.draft_logits.assign(slots, slots_np)
+        spec.draft_watermarker = spec.acceptance_estimator = None
+        spec._d2t_scatter_index = None
+        spec.use_fp64_gumbel = False
+        spec._sharded_sequential_comm = comm
+        return spec
+
+    ref = speculator(sharded=False)
+    ref._sample_sequential(num_reqs, head_hidden)
+    assert ref.draft_tokens[:num_reqs].unique().numel() > n_spec
+
+    head.vocab_parallel = False
+    sent: dict[int, torch.Tensor] = {}
+    ranks = []
+    for tp_rank in range(tp_size):
+
+        def all_gather(out, local, tp_rank=tp_rank):
+            sent[tp_rank] = local.clone()
+            if len(sent) == tp_size:
+                out.copy_(torch.cat([sent[r] for r in range(tp_size)]))
+
+        # Every rank computes the same rows' vocab shards, so rank r receives
+        # the full-vocab rows of its block.
+        def all_to_all(logits, splits, rows, tp_rank=tp_rank):
+            return logits.view(len(splits), rows, -1)[tp_rank]
+
+        group = SimpleNamespace(rank_in_group=tp_rank, world_size=tp_size)
+        with mock.patch.object(parallel_state, "_TP", group):
+            spec = speculator(sharded=True, comm=SimpleNamespace(all_gather=all_gather))
+        ranks.append((group, all_to_all, spec))
+    # Every rank's drafts reach the all-gather by the second pass.
+    for _ in range(2):
+        for group, all_to_all, spec in ranks:
+            with (
+                mock.patch.object(parallel_state, "_TP", group),
+                mock.patch.object(
+                    inkling2_speculator, "all_to_all_vocab_shards", all_to_all
+                ),
+            ):
+                spec._sample_sequential_sharded(num_reqs, head_hidden)
+
+    for *_, spec in ranks:
+        assert torch.equal(spec.draft_tokens[:num_reqs], ref.draft_tokens[:num_reqs])
+        if probabilistic:
+            cache = spec.draft_logits
+            for i in range(spec.draft_logits._shard_idx, num_reqs, tp_size):
+                ref_logits = ref.draft_logits.values[slots_np[i]]
+                assert torch.equal(cache.values[i // tp_size], ref_logits)
 
 
 @pytest.mark.parametrize("is_local", [True, False])

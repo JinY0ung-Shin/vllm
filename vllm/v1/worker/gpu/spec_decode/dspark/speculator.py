@@ -359,6 +359,36 @@ class DSparkSpeculator(DFlashSpeculator):
         confidence = self.model.compute_confidence(hidden, markov_embeds.flatten(0, 1))
         return confidence.view(shape)
 
+    def _sharded_sequential_layout(
+        self, num_reqs: int
+    ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Owner-sorted request layout of `_sample_sequential_sharded`.
+
+        Returns:
+            The per-rank capacity `cdiv(num_reqs, tp_size)`; the
+            `[tp_size, capacity]` requests each rank owns, -1 for padding;
+            their `[tp_size, capacity, num_speculative_steps]` sample rows,
+            where padding reads request 0's; and the `[num_reqs]` row of each
+            request in results all-gathered from every rank's capacity rows.
+
+        """
+        tp_size = get_tp_group().world_size
+        capacity = cdiv(num_reqs, tp_size)
+        # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
+        send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
+            tp_size, device=self.device
+        ).unsqueeze(-1)
+        # Mark padding slots with -1.
+        send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
+        req_idxs = torch.arange(num_reqs, device=self.device)
+        # Inverse of send_reqs (ignoring padding).
+        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
+        send_rows = (
+            send_reqs.clamp(min=0).unsqueeze(-1) * self.num_speculative_steps
+            + self._step_cols
+        )
+        return capacity, send_reqs, send_rows, gathered_src_idxs
+
     def _sample_sequential_sharded(
         self, num_reqs: int, head_hidden: torch.Tensor
     ) -> None:
@@ -376,22 +406,12 @@ class DSparkSpeculator(DFlashSpeculator):
         tp_group = get_tp_group()
         tp_size, tp_rank = tp_group.world_size, tp_group.rank_in_group
         n_spec = self.num_speculative_steps
-        capacity = cdiv(num_reqs, tp_size)
-        # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
-        send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
-            tp_size, device=self.device
-        ).unsqueeze(-1)
-        # Mark padding slots with -1.
-        send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
-        req_idxs = torch.arange(num_reqs, device=self.device)
-        # Inverse of send_reqs (ignoring padding), used for restoring the
-        # all-gathered drafts/confidences into the original request order.
-        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
+        capacity, send_reqs, send_rows, gathered_src_idxs = (
+            self._sharded_sequential_layout(num_reqs)
+        )
 
         # Re-shard the draft logits from the vocab dimension to the batch dimension.
         # Afterwards, each rank holds the full-vocab logits of its own requests.
-        # Padding slots read request 0's rows, and their results are discarded.
-        send_rows = send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols
         send_hidden = head_hidden[self.sample_indices[send_rows.flatten()]]
         local_logits = self.model.compute_draft_logits_local(send_hidden)
         num_local_rows = capacity * n_spec
