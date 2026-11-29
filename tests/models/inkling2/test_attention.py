@@ -8,6 +8,9 @@ The attention reference uses scale-after-add relative bias::
     rel_bias(i, j, h) = rel_logits[i, h, i - j] if 0 <= i - j < rel_extent else 0
 """
 
+import math
+
+import numpy as np
 import pytest
 import torch
 
@@ -91,6 +94,70 @@ def _ref_attention(
         out[start : start + q_len] = torch.einsum("hqk,khd->qhd", scores.softmax(-1), v)
         start += q_len
     return out, lse
+
+
+def _portable_attention(
+    q,
+    key_cache,
+    value_cache,
+    rel,
+    block_table,
+    seqlens,
+    cu_seqlens_q,
+    scale,
+    window,
+    splits,
+):
+    """`rel_attention`'s fp32 output and `(H, T)` LSE, merging the split
+    partials in torch for more than one split."""
+    from vllm.models.inkling2.nvidia.ops.attention_sm90 import (
+        MODE_OUT_LSE,
+        MODE_PARTIAL,
+        rel_attention,
+    )
+
+    num_tokens, num_heads, _ = q.shape
+    if splits == 1:
+        out = torch.empty(q.shape, device=q.device)
+        lse = torch.empty(num_heads, num_tokens, device=q.device)
+    else:
+        out = torch.empty(splits, *q.shape, device=q.device)
+        lse = torch.empty(splits, num_tokens, num_heads, device=q.device)
+    rel_attention(
+        q,
+        key_cache,
+        value_cache,
+        out,
+        lse,
+        rel,
+        block_table=block_table,
+        cache_seqlens=seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_query_len=int(cu_seqlens_q.diff().max()),
+        softmax_scale=scale,
+        window=window,
+        num_splits=splits,
+        mode=MODE_OUT_LSE if splits == 1 else MODE_PARTIAL,
+    )
+    if splits == 1:
+        return out, lse
+    lse = lse * math.log(2)
+    merged = lse.logsumexp(0)
+    weights = (lse - merged).exp().nan_to_num()
+    return (out * weights[..., None]).sum(0), merged.t()
+
+
+def _paged_kv(seqs, num_kv_heads, block_size, cache_dtype):
+    """K and V of a shuffled `[blocks, block_size, kv_heads, (K | V)]` cache
+    (keys L2-normalized as in the model) and the requests' block table."""
+    max_blocks = -(-max(kv_len for _, kv_len in seqs) // block_size)
+    num_blocks = len(seqs) * max_blocks + 1
+    kv = torch.randn(num_blocks, block_size, num_kv_heads, 2 * HEAD_DIM, device="cuda")
+    kv[..., :HEAD_DIM] = torch.nn.functional.normalize(kv[..., :HEAD_DIM], dim=-1) * 2
+    key_cache, value_cache = kv.to(cache_dtype).split(HEAD_DIM, dim=-1)
+    block_table = torch.randperm(num_blocks - 1, device="cuda") + 1
+    block_table = block_table[: len(seqs) * max_blocks].view(len(seqs), -1).int()
+    return key_cache, value_cache, block_table
 
 
 @requires_sm90
@@ -205,14 +272,10 @@ def test_inkling2_rel_attention(
     from vllm.models.inkling2.nvidia.ops.attention import (
         _INKLING2_FA4_REL_ATTENTION_KERNEL,
     )
-    from vllm.models.inkling2.nvidia.ops.attention_sm90 import (
-        MODE_OUT_LSE,
-        rel_attention,
-    )
 
     sm100 = use_sm100_kernels()
-    if not sm100 and (num_splits, use_scheduler) != (1, True):
-        pytest.skip("the Hopper kernel does not split prefill")
+    if not sm100 and use_scheduler and num_splits > 1:
+        pytest.skip("the Hopper kernel has no split scheduler")
     torch.manual_seed(0)
     device = "cuda"
     seqs = SCENARIOS[scenario]
@@ -266,21 +329,17 @@ def test_inkling2_rel_attention(
             lse=lse,
         )
     else:
-        rel_attention(
+        out, lse = _portable_attention(
             q,
             key_cache,
             value_cache,
-            out,
-            lse,
             rel_in,
-            block_table=block_table,
-            cache_seqlens=seqused_k,
-            cu_seqlens_q=cu_seqlens_q,
-            max_query_len=max(q_lens),
-            softmax_scale=scale,
-            window=0 if window_left is None else window_left + 1,
-            num_splits=1,
-            mode=MODE_OUT_LSE,
+            block_table,
+            seqused_k,
+            cu_seqlens_q,
+            scale,
+            0 if window_left is None else window_left + 1,
+            num_splits,
         )
     lse = lse.t()
 
@@ -290,6 +349,151 @@ def test_inkling2_rel_attention(
     assert lse.shape == (num_tokens, num_heads) and lse.dtype == torch.float32
     torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=1e-5)
+
+
+@requires_sm90
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("block_size", [160, 256])
+@pytest.mark.parametrize("window_left", [None, REL_EXTENT - 1])
+@pytest.mark.parametrize("num_splits", [1, 5])
+@torch.inference_mode()
+def test_portable_attention_long_context(
+    cache_dtype, block_size, window_left, num_splits
+):
+    """At TP8 shapes, keys beyond the relative extent of a whole query tile
+    (no bias, no masks), key blocks within it and the masked edges match the
+    reference, with split partials merged by their LSE."""
+    torch.manual_seed(0)
+    heads, kv_heads = 6, 1
+    seqs = [(300, 5300), (1, 4100), (8, 2900), (37, 1100)]
+    num_tokens = sum(q_len for q_len, _ in seqs)
+    key_cache, value_cache, block_table = _paged_kv(
+        seqs, kv_heads, block_size, cache_dtype
+    )
+    q = torch.randn(num_tokens, heads, HEAD_DIM, device="cuda")
+    q = (torch.nn.functional.normalize(q, dim=-1) * 3).bfloat16()
+    rel_logits = torch.randn(
+        num_tokens, heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16
+    )
+    rel_in = shear_rel_logits(rel_logits, seqs, 128, window_left is not None)
+    cu_seqlens_q = torch.tensor(
+        np.cumsum([0] + [q_len for q_len, _ in seqs]), device="cuda"
+    ).int()
+    seqlens = torch.tensor([kv_len for _, kv_len in seqs], device="cuda").int()
+    scale = HEAD_DIM**-0.5
+
+    out, lse = _portable_attention(
+        q,
+        key_cache,
+        value_cache,
+        rel_in,
+        block_table,
+        seqlens,
+        cu_seqlens_q,
+        scale,
+        0 if window_left is None else window_left + 1,
+        num_splits,
+    )
+
+    ref_out, ref_lse = _ref_attention(
+        q, key_cache, value_cache, rel_logits, seqs, block_table, scale, window_left
+    )
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse.t(), ref_lse, atol=1e-4, rtol=1e-5)
+
+
+@requires_sm90
+@pytest.mark.parametrize("window_left", [None, REL_EXTENT - 1])
+@pytest.mark.parametrize("num_splits", [1, 4])
+@torch.inference_mode()
+def test_inkling2_rel_prefill_attention(window_left, num_splits):
+    """The prefill requests after a mixed batch's decode requests, as the
+    model slices them, match the reference through the gated portable path
+    (fused, or merged and gated from split partials); padding tokens come
+    out zero and the decode part is not written."""
+    from vllm.models.inkling2.nvidia.ops.attention import rel_prefill_attention
+
+    torch.manual_seed(0)
+    heads, kv_heads = 6, 1
+    seqs = [(1, 3000), (2, 1500), (300, 4400), (130, 130)]
+    num_decodes, num_padding = 2, 3
+    query_lens = [q_len for q_len, _ in seqs]
+    num_tokens = sum(query_lens)
+    num_decode_tokens = sum(query_lens[:num_decodes])
+    key_cache, value_cache, block_table = _paged_kv(seqs, kv_heads, 256, torch.bfloat16)
+    q = torch.randn(num_tokens + num_padding, heads, HEAD_DIM, device="cuda")
+    q = (torch.nn.functional.normalize(q, dim=-1) * 3).bfloat16()
+    rel_logits = torch.randn(
+        num_tokens, heads, REL_EXTENT, device="cuda", dtype=torch.bfloat16
+    )
+    rel_in = shear_rel_logits(rel_logits, seqs, 128, window_left is not None)
+    width = heads * HEAD_DIM
+    proj = torch.randn(q.shape[0], width + heads + 4, device="cuda").bfloat16()
+    gate, sinks = proj[:, :width], proj[:, width : width + heads]
+    cu_seqlens_q = torch.tensor(np.cumsum([0, *query_lens]), device="cuda").int()
+    seqlens = torch.tensor([kv_len for _, kv_len in seqs], device="cuda").int()
+    scale = HEAD_DIM**-0.5
+    out = torch.full_like(gate, float("nan"))
+
+    rel_prefill_attention(
+        q[num_decode_tokens:],
+        key_cache,
+        value_cache,
+        rel_in[num_decode_tokens:],
+        gate[num_decode_tokens:],
+        sinks[num_decode_tokens:],
+        out[num_decode_tokens:],
+        block_table=block_table[num_decodes:],
+        cache_seqlens=seqlens[num_decodes:],
+        cu_seqlens_q=cu_seqlens_q[num_decodes:] - num_decode_tokens,
+        max_query_len=max(query_lens),
+        num_actual_tokens=num_tokens - num_decode_tokens,
+        softmax_scale=scale,
+        window=0 if window_left is None else window_left + 1,
+        num_splits=num_splits,
+    )
+
+    ref_out, ref_lse = _ref_attention(
+        q[:num_tokens],
+        key_cache,
+        value_cache,
+        rel_logits,
+        seqs,
+        block_table,
+        scale,
+        window_left,
+    )
+    gate, sinks = gate[:num_tokens].float(), sinks[:num_tokens].float()
+    expected = ref_out.view(num_tokens, -1) * torch.sigmoid(gate)
+    expected *= torch.sigmoid(ref_lse - sinks).repeat_interleave(HEAD_DIM, dim=1)
+    assert out[:num_decode_tokens].isnan().all()
+    torch.testing.assert_close(
+        out[num_decode_tokens:num_tokens].float(),
+        expected[num_decode_tokens:],
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    assert (out[num_tokens:] == 0).all()
+
+
+@requires_sm90
+def test_plan_rel_attention():
+    """Window layers and launches whose partials would exceed the buffer cap
+    never split; a long prefix over too few query tiles to fill the SMs
+    does, within the cap; many short prefills do not."""
+    from vllm.models.inkling2.nvidia.ops.attention_sm90 import plan_rel_attention
+
+    def plan(is_local, query_lens, seq_lens, heads=6, kv_heads=1):
+        return plan_rel_attention(
+            is_local, np.array(query_lens), np.array(seq_lens), heads, kv_heads
+        )
+
+    assert plan(True, [256], [131072]) == 1
+    assert plan(False, [0, 0], [10, 20]) == 1
+    assert plan(False, [65536], [131072], heads=48, kv_heads=8) == 1
+    assert 1 < plan(False, [256], [131072]) <= 16
+    assert 1 < plan(False, [256, 300], [65536, 300]) <= 16
+    assert plan(False, [64] * 64, [64] * 64) == 1
 
 
 @requires_sm90

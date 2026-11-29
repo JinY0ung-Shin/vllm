@@ -1295,13 +1295,29 @@ def _decode_attention(
     if fuse_gate:
         out[num_actual_tokens:].zero_()
         return
+    _combine_splits(o_part, lse_part, gate, sinks, out, num_actual_tokens, not draft)
+
+
+def _combine_splits(
+    o_part: torch.Tensor,
+    lse_part: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    num_actual_tokens: int,
+    gated: bool,
+) -> None:
+    """Merge the fp32 split partials `(S, T', H, D)` into the bf16
+    `(T, H * D)` `out`, gated if `gated`; rows from `num_actual_tokens`
+    on are zeroed."""
+    num_splits, num_tokens, num_heads, head_dim = o_part.shape
     # Small batches spread the merge over more programs; larger ones merge a
     # whole head per (narrow) program.
     if num_tokens * num_heads >= 512:
         block_d, num_warps = head_dim, 2 if num_splits > 32 else 1
     else:
         block_d, num_warps = 32, 4
-    _rel_decode_combine_kernel[(num_tokens, num_heads, head_dim // block_d)](
+    _rel_decode_combine_kernel[(out.shape[0], num_heads, head_dim // block_d)](
         o_part,
         lse_part,
         gate,
@@ -1316,10 +1332,67 @@ def _decode_attention(
         NUM_SPLITS=num_splits,
         BLOCK_S=triton.next_power_of_2(num_splits),
         BLOCK_D=block_d,
-        GATED=not draft,
+        GATED=gated,
         num_warps=num_warps,
         launch_pdl=current_platform.is_arch_support_pdl(),
     )
+
+
+def rel_prefill_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    rel_logits: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_query_len: int,
+    num_actual_tokens: int,
+    softmax_scale: float,
+    window: int,
+    num_splits: int,
+) -> None:
+    """Write the gated bf16 `(T, H * D)` attention output of prefill requests
+    on the portable `rel_attention` kernel (Hopper, SM8x and SM12x).
+
+    A single split gates its output in the kernel; more splits (see
+    `plan_rel_attention`) write fp32 partials that the combine kernel merges
+    and gates. Tokens from `num_actual_tokens` on are zeroed.
+    """
+    q = q[:num_actual_tokens]
+    fuse_gate = num_splits == 1
+    o_part = q.new_empty(
+        (0 if fuse_gate else num_splits, *q.shape), dtype=torch.float32
+    )
+    lse_part = q.new_empty(
+        (0 if fuse_gate else num_splits, *q.shape[:2]), dtype=torch.float32
+    )
+    rel_attention(
+        q,
+        key_cache,
+        value_cache,
+        out if fuse_gate else o_part,
+        None if fuse_gate else lse_part,
+        rel_logits,
+        gate,
+        sinks,
+        block_table=block_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+        max_query_len=max_query_len,
+        softmax_scale=softmax_scale,
+        window=window,
+        num_splits=num_splits,
+        mode=MODE_GATED if fuse_gate else MODE_PARTIAL,
+    )
+    if fuse_gate:
+        out[num_actual_tokens:].zero_()
+    else:
+        _combine_splits(o_part, lse_part, gate, sinks, out, num_actual_tokens, True)
 
 
 def _launch_rel_verify(

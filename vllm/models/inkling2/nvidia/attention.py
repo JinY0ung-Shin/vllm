@@ -57,8 +57,9 @@ from .ops.attention import (
     plan_attention,
     plan_decode_attention,
     rel_decode_attention,
+    rel_prefill_attention,
 )
-from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
+from .ops.attention_sm90 import plan_rel_attention
 from .ops.linear import linear
 from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
 from .ops.sconv import attention_prologue, shift_rel_proj
@@ -67,7 +68,7 @@ from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 
 @dataclass
 class Inkling2AttentionMetadata(FlashAttentionMetadata):
-    # Host copies for planning FA4 splits (exact for prefill requests).
+    # Host copies for planning prefill splits (exact for prefill requests).
     query_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
     seq_lens_cpu: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
 
@@ -498,7 +499,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                 decode_splits,
                 num_decodes,
             )
-        if num_decode_tokens < num_tokens:
+        if num_decode_tokens < num_tokens and not use_sm100_kernels():
+            self._rel_prefill_attention(
+                md,
+                kv_cache,
+                clipped_q[num_decode_tokens:],
+                rel_logits[num_decode_tokens:],
+                gate[num_decode_tokens:],
+                sinks[num_decode_tokens:],
+                output[num_decode_tokens:],
+                num_decodes,
+            )
+        elif num_decode_tokens < num_tokens:
             out = q.new_empty(
                 (num_tokens - num_decode_tokens, self.num_heads, self.head_dim),
                 dtype=torch.float32,
@@ -598,6 +610,52 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             num_splits=num_splits,
         )
 
+    def _rel_prefill_attention(
+        self,
+        md: Inkling2AttentionMetadata | None,
+        kv_cache: torch.Tensor,
+        q: torch.Tensor,
+        rel_logits: torch.Tensor,
+        gate: torch.Tensor,
+        sinks: torch.Tensor,
+        output: torch.Tensor,
+        num_decodes: int,
+    ) -> None:
+        """`rel_prefill_attention` (Hopper and SM12x) for the requests after
+        the first `num_decodes`, split as planned from the host lengths."""
+        if md is None:
+            output.zero_()
+            return
+        num_decode_tokens = md.num_decode_tokens if num_decodes else 0
+        cu_seqlens_q = md.query_start_loc[num_decodes:]
+        if num_decodes:
+            cu_seqlens_q = cu_seqlens_q - num_decode_tokens
+        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        rel_prefill_attention(
+            q,
+            key_cache,
+            value_cache,
+            rel_logits,
+            gate,
+            sinks,
+            output,
+            block_table=md.block_table[num_decodes:],
+            cache_seqlens=md.seq_lens[num_decodes:],
+            cu_seqlens_q=cu_seqlens_q,
+            max_query_len=md.max_query_len,
+            num_actual_tokens=md.num_actual_tokens - num_decode_tokens,
+            softmax_scale=self.scaling,
+            window=self.sliding_window if self.is_local else 0,
+            num_splits=plan_rel_attention(
+                self.is_local,
+                md.query_lens_cpu[num_decodes:],
+                md.seq_lens_cpu[num_decodes:],
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+            ),
+        )
+
     def _fa4_attention(
         self,
         md: FlashAttentionMetadata,
@@ -617,26 +675,6 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
         if num_decodes:
             cu_seqlens_q = cu_seqlens_q - num_decode_tokens
         key_cache, value_cache = self._split_kv_cache(kv_cache)
-        if not use_sm100_kernels():
-            rel_attention(
-                q[:nt],
-                key_cache,
-                value_cache,
-                out,
-                lse,
-                rel_logits,
-                block_table=md.block_table[num_decodes:],
-                cache_seqlens=md.seq_lens[num_decodes:],
-                cu_seqlens_q=cu_seqlens_q,
-                max_query_len=md.max_query_len,
-                softmax_scale=self.scaling,
-                window=self.sliding_window if self.is_local else 0,
-                num_splits=1,
-                mode=MODE_OUT_LSE,
-            )
-            out[nt:].zero_()
-            lse[:, nt:].zero_()
-            return
         _INKLING2_FA4_REL_ATTENTION_KERNEL(
             q[:nt],
             key_cache,
