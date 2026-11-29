@@ -520,6 +520,7 @@ class Inkling2ForConditionalGeneration(
     # LoRA (``lora.py``): adapters use the checkpoint's module names.
     packed_modules_mapping = PACKED_MODULES_MAPPING
     embedding_modules: dict[str, str] = {}
+    supports_encoder_tp_data = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr=LORA_NAME_SUBSTRINGS,
         orig_to_new_prefix=LORA_NAME_PREFIXES,
@@ -606,7 +607,10 @@ class Inkling2ForConditionalGeneration(
         assert isinstance(patches, torch.Tensor)
         assert isinstance(grid_thw, torch.Tensor)
         assert self.visual is not None
-        embeds = self.visual(patches, grid_thw)
+        if self.visual.use_data_parallel:
+            embeds = self.visual.forward_data_parallel(patches, grid_thw)
+        else:
+            embeds = self.visual(patches, grid_thw)
         return embeds.split(grid_thw.prod(-1).tolist())
 
     # Encoder CUDA graphs (``compilation_config.cudagraph_mm_encoder``): one

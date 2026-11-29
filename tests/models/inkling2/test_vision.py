@@ -132,6 +132,45 @@ def test_packed_images_match_per_image_reference():
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("tp_size", [2, 3, 8])
+def test_data_parallel_matches_replicated(monkeypatch, tp_size):
+    """With `mm_encoder_tp_mode="data"` each rank encodes its share of the
+    images (none for some ranks at TP 8); after the all-gather every rank
+    holds the replicated encoder's output in image order."""
+    import vllm.models.inkling2.nvidia.vision as vision
+
+    torch.manual_seed(0)
+    enc = Inkling2VisionEncoder(CONFIG, text_hidden_size=192).cuda()
+    for param in enc.parameters():
+        param.data.normal_(0, 0.05)
+    grids = [(3, 5), (7, 2), (1, 1), (2, 2)]
+    patches = torch.randint(-1, 256, (sum(h * w for h, w in grids), 40, 40, 3))
+    patches = patches.cuda().bfloat16()
+    grid_thw = torch.tensor([(1, h, w) for h, w in grids])
+    expected = enc(patches, grid_thw)
+
+    monkeypatch.setattr(vision, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    shards: list[torch.Tensor] = []
+
+    def record(x: torch.Tensor, dim: int) -> torch.Tensor:
+        shards.append(x.clone())
+        return x.repeat(tp_size, 1)
+
+    monkeypatch.setattr(vision, "tensor_model_parallel_all_gather", record)
+    for rank in range(tp_size):
+        monkeypatch.setattr(vision, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        enc.forward_data_parallel(patches, grid_thw)
+    gathered = torch.cat(shards)
+    monkeypatch.setattr(
+        vision, "tensor_model_parallel_all_gather", lambda x, dim: gathered
+    )
+    for rank in range(tp_size):
+        monkeypatch.setattr(vision, "get_tensor_model_parallel_rank", lambda r=rank: r)
+        out = enc.forward_data_parallel(patches, grid_thw)
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+
 def test_gather_patches_matches_cpu_normalization():
     """Raw pixels (and -1 padding) normalize bitwise like the CPU processor's
     float32 CLIP step followed by the encoder's bf16 PE remap."""

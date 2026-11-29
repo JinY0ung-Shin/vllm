@@ -7,6 +7,7 @@ Module names mirror the checkpoint, so `model.visual.<name>` loads into
 `q_proj`/`k_proj`/`v_proj` load into one fused `qkv_proj`.
 """
 
+import itertools
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any, NamedTuple
@@ -16,7 +17,16 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.vision import (
+    get_load_balance_assignment,
+    is_vit_use_data_parallel,
+)
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
 from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups
 from vllm.models.inkling2.nvidia.ops.vision import (
@@ -171,13 +181,17 @@ class Inkling2VisionBackbone(nn.Module):
 class Inkling2VisionEncoder(nn.Module):
     """Maps raw `[N, 40, 40, 3]` bf16 pixel patches (-1 = padding) to decoder
     embeddings: a ViT with a CLS token per image, then a 2x2 merge projection to
-    `text_hidden_size`. Runs replicated on every TP rank. Images are stills,
-    so the `temporal_patch_size` frames of a patch are equal and their mean is
-    the frame itself.
+    `text_hidden_size`. Its weights are replicated on every TP rank; with
+    `mm_encoder_tp_mode="data"` the ranks split the images between them
+    (`forward_data_parallel`). Images are stills, so the `temporal_patch_size`
+    frames of a patch are equal and their mean is the frame itself.
     """
 
     def __init__(self, config: Mapping[str, Any], text_hidden_size: int) -> None:
         super().__init__()
+        self.use_data_parallel = (
+            is_vit_use_data_parallel() and get_tensor_model_parallel_world_size() > 1
+        )
         self.patch_size = config["native_patch_size"]
         self.merge_size = config["adapter_merge_size"]
         self.posemb_grid_size = config["posemb_grid_size"]
@@ -248,6 +262,36 @@ class Inkling2VisionEncoder(nn.Module):
         assert sum(h * w for _, h, w in grid) == pixels.shape[0]
 
         return self.encode(pixels, self.metadata(grid, pixels.device))
+
+    def forward_data_parallel(
+        self, pixels: torch.Tensor, grid_thw: torch.Tensor
+    ) -> torch.Tensor:
+        """`forward` with whole images balanced by size over the TP ranks:
+        each rank encodes its share, and the outputs are all-gathered back
+        in image order."""
+        sizes = [h * w for _, h, w in grid_thw.tolist()]
+        tp_size = get_tensor_model_parallel_world_size()
+        order, counts, loads = get_load_balance_assignment(sizes, tp_size)
+        bounds = [0, *itertools.accumulate(counts)]
+        rank = get_tensor_model_parallel_rank()
+        local = order[bounds[rank] : bounds[rank + 1]]
+        offsets = [0, *itertools.accumulate(sizes)]
+        rank_len = max(loads)
+        out = pixels.new_empty((rank_len, self.text_hidden_size))
+        if local:
+            local_pixels = torch.cat(
+                [pixels[offsets[i] : offsets[i + 1]] for i in local]
+            )
+            out[: loads[rank]] = self.forward(local_pixels, grid_thw[local])
+        gathered = tensor_model_parallel_all_gather(out, dim=0)
+        starts = [0] * len(sizes)
+        for r in range(tp_size):
+            row = r * rank_len
+            for i in order[bounds[r] : bounds[r + 1]]:
+                starts[i] = row
+                row += sizes[i]
+        rows = np.concatenate([np.arange(s, s + n) for s, n in zip(starts, sizes)])
+        return gathered.index_select(0, torch.from_numpy(rows).to(gathered.device))
 
     def encode(self, pixels: torch.Tensor, metadata: VisionMetadata) -> torch.Tensor:
         """Encodes packed patches with fixed-shape (CUDA-graphable) kernels."""

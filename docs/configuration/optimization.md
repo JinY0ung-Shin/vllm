@@ -348,6 +348,7 @@ Known supported models (with implementation references and benchmarks where avai
 - Gemma 4 (<https://github.com/vllm-project/vllm/pull/60314>)
 - GLM-4.1V or above (<https://github.com/vllm-project/vllm/pull/23168>)
 - HY4 VL and HY4-Flash VL (<https://github.com/vllm-project/vllm/pull/69676>)
+- Inkling 2 Small and Inkling 2 Mini
 - InternVL (<https://github.com/vllm-project/vllm/pull/23909>)
 - Kimi-K2.5/K2.6 (<https://github.com/vllm-project/vllm/pull/68739>)
 - Kimi-VL (<https://github.com/vllm-project/vllm/pull/23817>)
