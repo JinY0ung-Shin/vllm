@@ -15,10 +15,10 @@ class Inkling2DSparkSpeculatorConfig(DSparkSpeculatorConfig):
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
         super().adapt_draft_model_config(spec)
-        if current_platform.is_device_capability_family(120):
+        if any(current_platform.is_device_capability_family(f) for f in (90, 120)):
             # The target's clipped, unit-scale FP8 cache does not describe the
             # draft's unnormalized values. Keep the draft cache in BF16.
             if spec.kv_cache_dtype is None:
                 spec.kv_cache_dtype = "auto"
             elif spec.kv_cache_dtype not in ("auto", "bfloat16"):
-                raise ValueError("Inkling2 DSpark on SM12 requires BF16 draft KV")
+                raise ValueError("Inkling2 DSpark requires BF16 draft KV")

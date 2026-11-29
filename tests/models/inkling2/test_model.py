@@ -237,15 +237,19 @@ def test_portable_fp16_kv_config(tmp_path, looped):
         ("probabilistic", "auto", "auto"),
     ]
     + (
+        [(None, "float16", "auto")]
+        if current_platform.is_device_capability_family(120)
+        else []
+    )
+    + (
         [
-            (None, "float16", "auto"),
             (None, "fp8_e4m3", "auto"),
             ("greedy", "fp8_e4m3", "auto"),
             ("probabilistic", "fp8_e4m3", "auto"),
             (None, "fp8_e4m3", "humming"),
             ("greedy", "fp8_e4m3", "humming"),
         ]
-        if current_platform.is_device_capability_family(120)
+        if any(current_platform.is_device_capability_family(f) for f in (90, 120))
         else []
     ),
 )

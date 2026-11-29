@@ -675,6 +675,14 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
     TRT-LLM-gen cubins; this path was validated with FlashInfer 0.7.4.
     No additional vLLM flag is required.
 
+!!! note "Inkling 2 FP8 KV cache"
+
+    On Hopper (SM90) and SM12x GPUs, Inkling 2 accepts `--kv-cache-dtype fp8`
+    (or `fp8_e4m3`), which halves the attention KV cache. The default is
+    `auto` (BF16). Keys and values are stored without scales, and the DSpark
+    draft keeps a BF16 KV cache. Validate accuracy on your workload before
+    enabling it.
+
 !!! note "HY4 and HY4 Flash"
 
     HY4 and HY4 Flash run on NVIDIA CUDA and on AMD ROCm gfx950 GPUs (MI350X,
