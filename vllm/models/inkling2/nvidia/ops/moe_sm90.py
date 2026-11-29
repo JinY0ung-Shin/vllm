@@ -109,45 +109,94 @@ def select_experts(
 
 
 @triton.jit
-def _swiglu_kernel(
+def _swiglu_row(
     GateUp,
     Weights,
-    Src2Dst,
     Out,
+    row,
+    start,
     N: tl.constexpr,
     BLOCK: tl.constexpr,
     GATE_CAP: tl.constexpr,
     UP_CAP: tl.constexpr,
 ):
-    """bf16 softcapped SwiGLU of a local row times its routing weight."""
-    row = tl.program_id(0)
-    if tl.load(Src2Dst + row) < 0:
-        return
-    start = tl.program_id(1) * BLOCK
     gamma = tl.load(Weights + row)
     values = _situ(GateUp, row, start, gamma, N, BLOCK, GATE_CAP, UP_CAP)
     tl.store(Out + row * N + start + tl.arange(0, BLOCK), values.to(tl.bfloat16))
 
 
+@triton.jit
+def _swiglu_kernel(
+    GateUp,
+    Weights,
+    Ids,
+    SortedIds,
+    NumSorted,
+    Out,
+    rows,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GATE_CAP: tl.constexpr,
+    UP_CAP: tl.constexpr,
+):
+    """bf16 softcapped SwiGLU of the local rows times their routing weights:
+    row `program_id(0)` if its `Ids` is local, or with `SortedIds`, every
+    `num_programs(0)`-th of its first `NumSorted` (padding: `rows`) from
+    this program's."""
+    start = tl.program_id(1) * BLOCK
+    if SortedIds is None:
+        row = tl.program_id(0)
+        if tl.load(Ids + row) >= 0:
+            _swiglu_row(GateUp, Weights, Out, row, start, N, BLOCK, GATE_CAP, UP_CAP)
+    else:
+        i = tl.program_id(0)
+        # The first row loads alongside the number of rows.
+        row = tl.load(SortedIds + i)
+        num_sorted = tl.load(NumSorted)
+        while i < num_sorted:
+            if row < rows:
+                _swiglu_row(
+                    GateUp, Weights, Out, row, start, N, BLOCK, GATE_CAP, UP_CAP
+                )
+            i += tl.num_programs(0)
+            row = tl.load(SortedIds + i, mask=i < num_sorted, other=rows)
+
+
 def swiglu(
     gate_up: torch.Tensor,
     weights: torch.Tensor,
-    src2dst: torch.Tensor,
+    ids: torch.Tensor,
     gate_cap: float,
     up_cap: float,
+    sorted_rows: tuple[torch.Tensor, torch.Tensor, int] | None = None,
 ) -> torch.Tensor:
     """`activation.swiglu_quantize`'s SiTU of the interleaved (gate, up)
-    columns times the routing weights, in bf16, for the local rows (the
-    others are left unset)."""
+    columns times the routing weights, in bf16, for the local rows (`ids`
+    >= 0; the others are left unset).
+
+    A program per row and column block, or with `sorted_rows`, only the
+    local rows are visited: `(sorted_ids, num_sorted, programs)`, the first
+    `num_sorted` of `sorted_ids` (`moe_align_block_size`, padded with the
+    number of rows) shared by `programs` programs per column block.
+    """
     rows, n = gate_up.shape[0], gate_up.shape[1] // 2
     block = 256 if n % 256 == 0 else 128
-    assert n % block == 0
+    assert n % block == 0 and ids.numel() == rows
+    sorted_ids = num_sorted = None
+    programs = rows
+    if sorted_rows is not None:
+        sorted_ids, num_sorted, programs = sorted_rows
+        # Each program's first row is in bounds.
+        assert 0 < programs <= sorted_ids.numel()
     out = torch.empty((rows, n), dtype=torch.bfloat16, device=gate_up.device)
-    _swiglu_kernel[(rows, n // block)](
+    _swiglu_kernel[(programs, n // block)](
         gate_up,
         weights,
-        src2dst,
+        ids,
+        sorted_ids,
+        num_sorted,
         out,
+        rows,
         N=n,
         BLOCK=block,
         GATE_CAP=gate_cap,
@@ -288,7 +337,6 @@ class HummingExperts:
         x: torch.Tensor,
         ids: torch.Tensor,
         weights: torch.Tensor,
-        src2dst: torch.Tensor,
         num_global_experts: int,
         gate_cap: float,
         up_cap: float,
@@ -309,7 +357,17 @@ class HummingExperts:
         gate_up = self._gemm(
             "w13", x, rows, alignments[block_m["w13"]], topk, valid_rows
         )
-        activated = swiglu(gate_up, weights, src2dst, gate_cap, up_cap)
+        # Under EP most rows are not local: the SiTU visits only the sorted
+        # local rows (the smaller block pads fewer), with programs for the
+        # expected rows and their experts' padding; a program takes several
+        # rows if more route here. While the padding makes as many sorted
+        # rows as there are rows (few tokens), a program per row is faster.
+        size = min(alignments)
+        sorted_ids, _, num_sorted = alignments[size]
+        expected = valid_rows + min(valid_rows, self.num_experts) * size
+        programs = min(sorted_ids.numel(), expected)
+        sorted_rows = (sorted_ids, num_sorted, programs) if programs < rows else None
+        activated = swiglu(gate_up, weights, ids, gate_cap, up_cap, sorted_rows)
         del gate_up
         return self._gemm(
             "w2", activated, rows, alignments[block_m["w2"]], 1, valid_rows

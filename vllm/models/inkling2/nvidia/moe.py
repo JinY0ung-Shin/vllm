@@ -296,7 +296,6 @@ class Inkling2Experts(nn.Module):
                 x,
                 ids,
                 gammas,
-                src2dst,
                 self.num_experts * self.ep_size,
                 self.gate_cap,
                 self.up_cap,

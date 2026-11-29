@@ -19,6 +19,9 @@ if not (
 import vllm.models.inkling2.nvidia.moe as moe_module  # noqa: E402
 import vllm.models.inkling2.nvidia.ops.moe_sm120 as moe_sm120  # noqa: E402
 import vllm.models.inkling2.nvidia.ops.trtllm_bmm as trtllm_bmm  # noqa: E402
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (  # noqa: E402
+    moe_align_block_size,
+)
 from vllm.models.inkling2.nvidia.moe import Inkling2MoE  # noqa: E402
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.activation import (  # noqa: E402
@@ -34,6 +37,7 @@ from vllm.models.inkling2.nvidia.ops.linear import linear_k_groups  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.moe_sm90 import (  # noqa: E402
     HummingExperts,
     select_experts,
+    swiglu,
 )
 from vllm.models.inkling2.nvidia.ops.mxfp8 import mxfp8_quantize  # noqa: E402
 from vllm.models.inkling2.nvidia.ops.nvfp4 import nvfp4_quantize  # noqa: E402
@@ -326,18 +330,116 @@ def test_humming_experts_are_deterministic(fmt: str, tokens: int):
     )
     ids = torch.randint(0, num_global, (tokens, 8), device="cuda", dtype=torch.int32)
     ids = torch.where(ids < num_experts, ids, -1)
-    rows = torch.arange(tokens * 8, device="cuda", dtype=torch.int32)
-    src2dst = torch.where(ids.flatten() >= 0, rows, -1)
     weights = torch.rand(tokens * 8, device="cuda")
     x = torch.randn(tokens, hidden, device="cuda").bfloat16()
-    local = src2dst >= 0
+    local = ids.flatten() >= 0
     assert local.any()
-    outs = [
-        experts(x, ids, weights, src2dst, num_global, 4.0, 25.0)[local]
-        for _ in range(5)
-    ]
+    outs = [experts(x, ids, weights, num_global, 4.0, 25.0)[local] for _ in range(5)]
     for out in outs[1:]:
         torch.testing.assert_close(out, outs[0], atol=0, rtol=0)
+
+
+def _skewed_local_ids(
+    tokens: int, num_local: int, num_global: int, all_local: int
+) -> torch.Tensor:
+    """EP routing `[T, 8]` (-1: not local) with the slots of the first
+    `all_local` tokens all local, as when equal tokens pick the experts of
+    one rank."""
+    ids = torch.stack(
+        [torch.randperm(num_global, device="cuda")[:8] for _ in range(tokens)]
+    )
+    ids[:all_local] = torch.randperm(num_local, device="cuda")[:8]
+    return torch.where(ids < num_local, ids, -1).int()
+
+
+@pytest.mark.parametrize("n", [1152, 2304])
+@pytest.mark.parametrize("programs", [None, 5, 256])
+def test_humming_swiglu_matches_reference_on_local_rows(n: int, programs):
+    """Hopper's SiTU equals the reference bitwise on every local row, both
+    with a program per row and over only the sorted local rows (padded per
+    expert), whether a program takes several rows or at most one."""
+    torch.manual_seed(0)
+    tokens, num_local = 64, 8
+    ids = _skewed_local_ids(tokens, num_local, 8 * num_local, tokens // 8)
+    rows = ids.numel()
+    x = (torch.randn(rows, 2 * n, device="cuda") * 4).bfloat16()
+    gammas = torch.rand(rows, device="cuda")
+    sorted_rows = None
+    if programs is not None:
+        sorted_ids, _, num_sorted = moe_align_block_size(
+            ids, 16, num_local, ignore_invalid_experts=True
+        )[:3]
+        sorted_rows = (sorted_ids, num_sorted, programs)
+    out = swiglu(x, gammas, ids, 4.0, 25.0, sorted_rows)
+
+    y = torch.empty((rows, n), dtype=torch.bfloat16, device="cuda")
+    _situ_reference_kernel[(rows, n // 128)](
+        x, gammas, y, n, 4.0, 25.0, enable_fp_fusion=False
+    )
+    local = ids.flatten() >= 0
+    assert torch.equal(out[local].view(torch.int16), y[local].view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_device_capability(90)
+        or current_platform.is_device_capability_family(120)
+    ),
+    reason="Humming bf16-activation experts (Hopper; SM12x runs them too)",
+)
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("tokens", [1, 64])
+def test_humming_experts_match_dequantized_reference(fmt: str, tokens: int):
+    """Hopper's experts under EP8 routing skewed to this rank (most tokens
+    with every slot local) match a per-row fp64 matmul over the dequantized
+    weights on each local row. One token takes a SiTU program per row; 64
+    tokens visit only the sorted local rows, several per program as there
+    are far more than the EP8 share."""
+    torch.manual_seed(0)
+    nvfp4 = fmt == "nvfp4"
+    hidden, inter, num_local = 512, 256, 8
+    num_global = 8 * num_local
+    random_q = random_nvfp4 if nvfp4 else random_mxfp8
+    dequant = dequant_nvfp4 if nvfp4 else dequant_mxfp8
+    global_scale = torch.rand(num_local, device="cuda") / 32 if nvfp4 else None
+    weights = {
+        "w13": (*random_q(num_local, 2 * inter, hidden), global_scale),
+        "w2": (*random_q(num_local, hidden, inter), global_scale),
+    }
+    experts = HummingExperts(
+        weights, ((2 * inter, hidden), (hidden, inter)), nvfp4=nvfp4
+    )
+    ids = _skewed_local_ids(tokens, num_local, num_global, max(1, 3 * tokens // 4))
+    gammas = torch.rand(ids.numel(), device="cuda")
+    x = torch.randn(tokens, hidden, device="cuda").bfloat16()
+    out = experts(x, ids, gammas, num_global, 4.0, 25.0)
+
+    def linear(a, name, e):
+        w, s, g = weights[name]
+        w = dequant(w[e], s[e]).double()
+        if g is not None:
+            w = w * g[e].double()
+        return (a.double() @ w.T).bfloat16().double()
+
+    flat = ids.flatten()
+    ref = torch.zeros((ids.numel(), hidden), dtype=torch.float64, device="cuda")
+    for e in range(num_local):
+        rows = (flat == e).nonzero()[:, 0]
+        gate_up = linear(x[rows // 8], "w13", e)
+        gate, up = gate_up[:, 0::2], gate_up[:, 1::2]
+        act = (
+            4.0
+            * torch.tanh(gate / 4.0)
+            * torch.sigmoid(gate)
+            * (25.0 * torch.tanh(up / 25.0))
+            * gammas[rows, None]
+        )
+        ref[rows] = linear(act.bfloat16(), "w2", e)
+    local = flat >= 0
+    ref = ref[local].bfloat16()
+    scale = ref.abs().max().item()
+    assert scale > 0.1
+    torch.testing.assert_close(out[local], ref, atol=1e-2 * scale, rtol=2e-2)
 
 
 def _torch_select_experts(logits, bias, topk, route_scale):
