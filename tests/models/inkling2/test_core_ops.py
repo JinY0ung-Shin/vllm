@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 import vllm.models.inkling2.nvidia.ops.sconv as sconv_ops
 from tests.models.inkling2.test_attention import shear_rel_logits
+from vllm.models.inkling.nvidia.ops.sconv import sconv_seq_metadata
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.conv_mix import conv_mix
 from vllm.models.inkling2.nvidia.ops.norm import rms_norm
@@ -21,6 +22,8 @@ from vllm.models.inkling2.nvidia.ops.sconv import (
     short_conv,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import WRITE_SINK_BLOCK_ID
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -392,6 +395,98 @@ def test_short_conv_chunked_matches_full_sequence(fused_residual, steps):
         if fused_residual:
             ref = (ress[i].float() + adds[i].float() + ref.float()).bfloat16()
         torch.testing.assert_close(torch.cat(outs[i]), ref, atol=0, rtol=1e-2)
+
+
+def _tail_only_steps(
+    lengths_steps, block_table, block, tail
+) -> Iterator[tuple[Any, Any, Any, _ConvMeta]]:
+    """Like `_chunked_steps`, but each step backs only the blocks of every
+    request's last `tail` tokens (as `ConvWindowManager` without drafts):
+    its lower new block-table entries are null, and the builder's metadata
+    kernel moves their rows to the write sink."""
+    table = torch.zeros_like(block_table)
+    num_blocks = [0] * block_table.shape[0]
+    done = [0] * len(lengths_steps[0])
+    for step in lengths_steps:
+        reqs = [i for i in range(len(step)) if step[i]]
+        for i in reqs:
+            end = done[i] + step[i]
+            tail_start = max(end - tail, 0) // block
+            for j in range(num_blocks[i], cdiv(end, block)):
+                table[i, j] = block_table[i, j] if j >= tail_start else 0
+            num_blocks[i] = max(num_blocks[i], cdiv(end, block))
+        rows = [torch.arange(done[i], done[i] + step[i], device=DEVICE) for i in reqs]
+        starts = torch.tensor([0, *[step[i] for i in reqs]]).cumsum(0)
+        slots = torch.cat(
+            [
+                table[i][r // block].long() * block + r % block
+                for i, r in zip(reqs, rows)
+            ]
+        )
+        num_tokens = slots.shape[0]
+        seq_idx = torch.empty(num_tokens, dtype=torch.int32, device=DEVICE)
+        query_start = torch.empty_like(seq_idx)
+        redirected = torch.empty_like(slots)
+        sconv_seq_metadata(
+            starts.to(DEVICE, torch.int32),
+            len(reqs),
+            num_tokens,
+            seq_idx,
+            query_start,
+            num_tokens,
+            slot_mapping=slots,
+            slot_mapping_out=redirected,
+            block_size=block,
+            sink_block=WRITE_SINK_BLOCK_ID,
+        )
+        meta = (torch.cat(rows), table[reqs], seq_idx, redirected, query_start)
+        yield reqs, rows, starts, meta
+        for i in reqs:
+            done[i] += step[i]
+
+
+@pytest.mark.parametrize("fused_mix", [False, True])
+@pytest.mark.parametrize("steps", [STEPS, LONG_STEPS, PADDED_STEPS])
+def test_conv_reads_only_each_steps_tail_rows(steps, fused_mix):
+    """The conv kernels read the conv-state cache only below a request's first
+    token of each step (in-step taps come from `x`), so a cache that backs only
+    every step's 3-row tail, with the other rows written to the write sink,
+    gives the full-sequence conv; the null block stays zero. `conv_mix` runs
+    the native kernel on Hopper and SM10x."""
+    width, block, heads, offset = 4, 4, 2, 256
+    dim = 2304 if fused_mix else 256
+    stream_width = dim // heads
+    totals = [sum(s[i] for s in steps) for i in range(4)]
+    xs = [torch.randn(n, dim, device=DEVICE).bfloat16() for n in totals]
+    weight = torch.randn(dim, width, device=DEVICE).bfloat16()
+    blocks_per_req = 64
+    cache = torch.zeros(
+        4 * blocks_per_req + 2, heads, block, offset + stream_width, device=DEVICE
+    ).bfloat16()
+    # Blocks 0 (null) and 1 (write sink) are never handed out.
+    block_table = (torch.randperm(4 * blocks_per_req, device=DEVICE) + 2).view(4, -1)
+    queries = torch.randn(1, dim, device=DEVICE) * dim**-0.5
+
+    outs: list[list[torch.Tensor]] = [[] for _ in totals]
+    for reqs, rows, starts, meta in _tail_only_steps(
+        steps, block_table.int(), block, width - 1
+    ):
+        x = torch.cat([xs[i][r] for i, r in zip(reqs, rows)])
+        if fused_mix:
+            out = torch.empty_like(x)
+            stack = torch.randn(1, *x.shape, device=DEVICE).bfloat16()
+            args = (out, None, None, stack, None, queries, None, 0.0)
+            conv_mix(x, weight, cache, *meta, offset, stream_width, *args)
+        else:
+            out = short_conv(x, weight, cache, *meta, offset, stream_width)
+        for j, i in enumerate(reqs):
+            outs[i].append(out[starts[j] : starts[j + 1]])
+    for i in range(4):
+        ref = _dense_conv(xs[i], weight, None)
+        torch.testing.assert_close(torch.cat(outs[i]), ref, atol=0, rtol=1e-2)
+    assert torch.count_nonzero(cache[0]) == 0
+    if steps is not STEPS:
+        assert torch.count_nonzero(cache[WRITE_SINK_BLOCK_ID]) > 0
 
 
 @pytest.mark.parametrize(

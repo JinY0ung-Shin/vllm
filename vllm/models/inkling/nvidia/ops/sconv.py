@@ -225,11 +225,16 @@ def _seq_metadata_kernel(
     qsl_ptr,  # [num_reqs + 1] int32 cumulative query start rows
     seq_idx_ptr,  # [T] int32 out: token -> owning request
     query_start_ptr,  # [T] int32 out: first x-row of the token's request
+    slot_ptr,  # [T] int64 slot mapping (with REDIRECT_NULL)
+    slot_out_ptr,  # [T] int64 out: slots of the null block moved to the sink
     num_reqs,
     num_actual_tokens,
     num_padded_tokens,
     n_iters,  # ceil(log2(num_reqs)): binary-search depth
+    block_size,
+    sink_offset,  # first slot of the write-sink block
     BLOCK: tl.constexpr,
+    REDIRECT_NULL: tl.constexpr,
 ):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tok = offs.to(tl.int32)
@@ -250,6 +255,14 @@ def _seq_metadata_kernel(
         tl.where(actual, query_start, 0),
         mask=padded,
     )
+    if REDIRECT_NULL:
+        slot = tl.load(slot_ptr + offs, mask=padded, other=-1)
+        in_null = (slot >= 0) & (slot < block_size)
+        tl.store(
+            slot_out_ptr + offs,
+            tl.where(in_null, slot + sink_offset, slot),
+            mask=padded,
+        )
 
 
 def sconv_seq_metadata(
@@ -259,12 +272,19 @@ def sconv_seq_metadata(
     seq_idx_out: torch.Tensor,
     query_start_out: torch.Tensor,
     num_padded_tokens: int | None = None,
+    slot_mapping: torch.Tensor | None = None,
+    slot_mapping_out: torch.Tensor | None = None,
+    block_size: int = 0,
+    sink_block: int = 0,
 ) -> None:
     """Fill static per-token seq_idx / query_start buffers in one launch.
 
     Replaces the arange + searchsorted + clamp + gather + 2x copy chain of the
     sconv metadata build with a single kernel writing both persistent buffers.
     Padded rows are filled with zero and must have `slot_mapping == -1`.
+
+    With `slot_mapping`, also copies it to `slot_mapping_out` with the slots of
+    the null block (block 0 of `block_size` slots) moved to block `sink_block`.
     """
     if num_padded_tokens is None:
         num_padded_tokens = num_actual_tokens
@@ -275,6 +295,12 @@ def sconv_seq_metadata(
     if num_padded_tokens > query_start_out.shape[0]:
         raise ValueError("query_start_out is too small for the padded token count")
 
+    redirect = slot_mapping is not None
+    if slot_mapping is not None:
+        assert slot_mapping_out is not None and block_size > 0
+        assert slot_mapping.shape[0] >= num_padded_tokens
+        assert slot_mapping_out.shape[0] >= num_padded_tokens
+
     BLOCK = 256
     n_iters = (num_reqs - 1).bit_length()
     grid = (triton.cdiv(num_padded_tokens, BLOCK),)
@@ -282,9 +308,14 @@ def sconv_seq_metadata(
         query_start_loc,
         seq_idx_out,
         query_start_out,
+        slot_mapping if redirect else seq_idx_out,
+        slot_mapping_out if redirect else seq_idx_out,
         num_reqs,
         num_actual_tokens,
         num_padded_tokens,
         n_iters,
+        block_size,
+        sink_block * block_size,
         BLOCK=BLOCK,
+        REDIRECT_NULL=redirect,
     )

@@ -51,6 +51,7 @@ from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
 from vllm.v1.core.kv_cache_utils import (
+    WRITE_SINK_BLOCK_ID,
     BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
@@ -64,6 +65,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ConvWindowManager,
     DFlashSlidingWindowManager,
     HiSparseHotManager,
     HiSparseResidentManager,
@@ -5353,6 +5355,83 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     held = [b for b in manager.coordinator.get_blocks("1")[1] if not b.is_null]
     # The 44-token request's tail from block 8, except blocks the hit left null.
     assert len(held) == num_held_blocks
+
+
+@pytest.mark.parametrize(
+    ("retention_interval", "cache_checkpoints", "conv_backed", "hit"),
+    [
+        # Chunk tails (blocks 9, 19, 24) and the replay boundary 96 (block 23).
+        (0, True, [9, 19, 23, 24], 96),
+        # Every 16-token boundary under dense retention.
+        (None, True, [3, 7, 9, 11, 15, 19, 23, 24], 96),
+        # Without checkpoints no hit reads the rows below 96: none (sparse) or
+        # one at a chunk end (dense).
+        (0, False, [9, 19, 24], 0),
+        (None, False, [9, 19, 24], 80),
+    ],
+)
+def test_conv_window_resend_hits_where_conv_rows_were_written(
+    retention_interval, cache_checkpoints, conv_backed, hit
+):
+    """A conv-state group backs only each chunk's tail and the rows below the
+    boundaries `cache_blocks` keeps, so a resent prompt still hits at its
+    replay boundary, though no chunk ended there, and never reads a row that
+    was not written."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=256,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["attn"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+                ),
+            ),
+            new_kv_cache_group(
+                ["conv"],
+                ConvWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+                    ),
+                    sliding_window=4,
+                    cache_checkpoints=cache_checkpoints,
+                    checkpoint_interval=retention_interval,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=4,
+        retention_interval=retention_interval,
+    )
+    # The write sink is never handed out.
+    assert manager.block_pool.get_num_free_blocks() == 254
+
+    req0 = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req0)
+    assert num_computed_tokens == 0
+    conv_blocks: list[KVCacheBlock] = []
+    for num_new_tokens in (40, 40, 20):
+        blocks = manager.allocate_slots(req0, num_new_tokens, 0, computed_blocks)
+        assert blocks is not None
+        conv_blocks += blocks.blocks[1]
+        req0.num_computed_tokens += num_new_tokens
+        computed_blocks = None
+    assert [i for i, b in enumerate(conv_blocks) if not b.is_null] == conv_backed
+    assert all(b.block_id != WRITE_SINK_BLOCK_ID for b in conv_blocks)
+    manager.free(req0)
+
+    req1 = make_request("1", list(range(100)), 4, sha256)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    assert num_computed_tokens == hit
+    if hit:
+        # The conv hit's last block holds rows [hit - 4, hit), written by req0.
+        hit_conv = computed_blocks.blocks[1]
+        assert len(hit_conv) == hit // 4
+        assert hit_conv[-1] is conv_blocks[hit // 4 - 1]
 
 
 def test_hybrid_cache_blocks_clamped_to_lcm():

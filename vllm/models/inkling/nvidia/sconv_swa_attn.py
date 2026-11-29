@@ -12,12 +12,17 @@ attn-output, mlp-output), packed head-major into one block:
 `D` is TP-invariant; per rank we store `H/TP` heads of width `D`. The conv
 reads/writes this cache out-of-band via a custom backend; the (smaller) conv page
 is padded up to the uniform attention page by `unify_kv_cache_spec_page_size`.
+
+With `tail_only`, the cache is managed by `ConvWindowManager`, which backs only
+the rows a later step or prefix-cache hit reads; the rows a step writes to null
+block-table entries are redirected to the pool's write-sink block. This needs
+kernels that read the cache only below each request's first token of a step.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
@@ -32,7 +37,11 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.kv_cache_utils import WRITE_SINK_BLOCK_ID
+from vllm.v1.core.single_type_kv_cache_manager import (
+    ConvWindowManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from .ops.sconv import sconv_seq_metadata
@@ -69,6 +78,16 @@ class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]
         self.query_start_buffer = torch.empty(
             max_num_tokens, dtype=torch.int32, device=device
         )
+        # Tail-only caches redirect the rows written to null block-table
+        # entries into the write sink, through their own slot mapping buffer.
+        forward_context = vllm_config.compilation_config.static_forward_context
+        tail_only = {forward_context[name].tail_only for name in layer_names}
+        assert len(tail_only) == 1
+        self.slot_mapping_buffer = (
+            torch.empty(max_num_tokens, dtype=torch.int64, device=device)
+            if tail_only.pop()
+            else None
+        )
 
     def build(
         self,
@@ -83,7 +102,18 @@ class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]
 
         # Per-token seq_idx (owning request) and query_start (first x-row of
         # that request; the fused kernel uses it to tell same-forward taps,
-        # read from x, from pre-forward taps, read from cache) in one launch.
+        # read from x, from pre-forward taps, read from cache) in one launch,
+        # which also redirects the slot mapping of tail-only caches.
+        slot_mapping = common_attn_metadata.slot_mapping[:num_padded_tokens]
+        redirect: dict[str, Any] = {}
+        if self.slot_mapping_buffer is not None:
+            redirect = dict(
+                slot_mapping=slot_mapping,
+                slot_mapping_out=self.slot_mapping_buffer,
+                block_size=self.kv_cache_spec.block_size,
+                sink_block=WRITE_SINK_BLOCK_ID,
+            )
+            slot_mapping = self.slot_mapping_buffer[:num_padded_tokens]
         sconv_seq_metadata(
             common_attn_metadata.query_start_loc,
             num_reqs,
@@ -91,11 +121,12 @@ class InklingSconvMetadataBuilder(AttentionMetadataBuilder[InklingSconvMetadata]
             self.seq_idx_buffer,
             self.query_start_buffer,
             num_padded_tokens,
+            **redirect,
         )
 
         return InklingSconvMetadata(
             block_table=common_attn_metadata.block_table_tensor,
-            slot_mapping=common_attn_metadata.slot_mapping[:num_padded_tokens],
+            slot_mapping=slot_mapping,
             seq_idx=self.seq_idx_buffer[:num_padded_tokens],
             query_start=self.query_start_buffer[:num_padded_tokens],
         )
@@ -131,9 +162,14 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         kernel_size: int,
         prefix: str,
         replicate_hidden: bool = False,
+        tail_only: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
+        vllm_config = get_current_vllm_config()
+        # Microbatching can split a request's step across forwards; the later
+        # part then reads rows a tail-only cache does not back.
+        self.tail_only = tail_only and not vllm_config.parallel_config.use_ubatching
         # Bound to the manager-allocated paged cache by bind_kv_cache; a
         # placeholder until then. Read out-of-band by InklingShortConv.
         self.kv_cache = torch.tensor([])
@@ -171,7 +207,6 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             (2 * head_dim, hidden_per_head),  # _ATTN
             (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
         )
-        vllm_config = get_current_vllm_config()
         self._dtype = vllm_config.model_config.dtype
         assert self._dtype == torch.bfloat16, (
             f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
@@ -203,6 +238,16 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             head_size_v=0,  # all 4 streams packed into head_size
             dtype=self._dtype,
         )
-        return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+        if not self.tail_only:
+            return SlidingWindowManager.layer_config(
+                spec, sliding_window=self.sliding_window
+            )
+        cache_config = vllm_config.cache_config
+        return ConvWindowManager.layer_config(
+            spec,
+            sliding_window=self.sliding_window,
+            num_speculative_tokens=vllm_config.num_speculative_tokens,
+            max_in_flight_steps=vllm_config.max_concurrent_batches,
+            cache_checkpoints=cache_config.enable_prefix_caching,
+            checkpoint_interval=cache_config.prefix_cache_retention_interval,
         )

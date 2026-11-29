@@ -156,6 +156,13 @@ def init_none_hash(hash_fn: Callable[[Any], bytes]):
     NONE_HASH = BlockHash(hash_fn(_NONE_HASH_SEED))
 
 
+# The block a pool holds back right after the null block (id 0) when a group's
+# manager `uses_write_sink`: the worker redirects the rows such a group's
+# kernels write to null block-table entries here, keeping the null block clean.
+# It is never handed out or read.
+WRITE_SINK_BLOCK_ID = 1
+
+
 @dataclass(slots=True)
 class KVCacheBlock:
     """KV-cache block metadata."""

@@ -203,6 +203,94 @@ def test_loop_serving_options_validation(tmp_path):
         Inkling2DSparkConfig.from_target(config)
 
 
+def _conv_state_null_and_sink_writes(model: torch.nn.Module) -> list[tuple[int, int]]:
+    """Per conv-state cache, the nonzero values of its null and write-sink
+    blocks."""
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.v1.core.kv_cache_utils import WRITE_SINK_BLOCK_ID
+
+    with gpu_sync_allowed():
+        return [
+            (
+                int(torch.count_nonzero(m.kv_cache[0])),
+                int(torch.count_nonzero(m.kv_cache[WRITE_SINK_BLOCK_ID])),
+            )
+            for m in model.modules()
+            if isinstance(m, InklingConvState)
+        ]
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+def test_tail_only_conv_state_decode_and_resend_match_prefill(
+    tmp_path, enable_pickle, speculative
+):
+    """The conv-state cache backs only the rows a later step or prefix-cache hit
+    reads (`ConvWindowManager`); the rows written to its null block-table
+    entries land in the write sink, never in the null block. Greedy decode
+    after a chunked prefill, with DSpark drafts rolled back when rejected under
+    async scheduling, gives the logprobs of one prefill over the same tokens;
+    a resent prompt hits at its replay boundary, where no chunk ended, and
+    decodes the same tokens."""
+    (tmp_path / "config.json").write_text(json.dumps(TINY_CONFIG))
+    llm = LLM(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        gpu_memory_utilization=0.035,
+        # The 700-token prompt prefills in 256-token chunks.
+        max_num_batched_tokens=256,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        speculative_config=(
+            {
+                "method": "dspark",
+                "num_speculative_tokens": 7,
+                "draft_sample_method": "greedy",
+            }
+            if speculative
+            else None
+        ),
+        limit_mm_per_prompt={"image": 0},
+    )
+    prompt = list(range(2, 702))
+    params = SamplingParams(
+        max_tokens=16, temperature=0, logprobs=0, ignore_eos=True, detokenize=False
+    )
+    first = llm.generate([{"prompt_token_ids": prompt}], params)[0]
+    resent = llm.generate([{"prompt_token_ids": prompt}], params)[0]
+    # No chunk ended between 512 and 700: a hit there reads the conv rows
+    # backed below the replay boundary (the last prompt token, floored to the
+    # hit alignment).
+    assert resent.num_cached_tokens is not None
+    assert 512 < resent.num_cached_tokens < 700
+    decoded = first.outputs[0]
+    assert resent.outputs[0].token_ids == decoded.token_ids
+
+    full = llm.generate(
+        [{"prompt_token_ids": prompt + list(decoded.token_ids)}],
+        SamplingParams(
+            max_tokens=1, prompt_logprobs=0, ignore_eos=True, detokenize=False
+        ),
+    )[0]
+    assert full.prompt_logprobs is not None and decoded.logprobs is not None
+    for step, token in enumerate(decoded.token_ids):
+        prefill = full.prompt_logprobs[len(prompt) + step]
+        assert prefill is not None and token in prefill
+        assert (
+            abs(prefill[token].logprob - decoded.logprobs[step][token].logprob) < 2e-2
+        )
+        assert prefill[token].rank == 1
+
+    (writes,) = llm.apply_model(_conv_state_null_and_sink_writes)
+    assert len(writes) == 2
+    for null_writes, sink_writes in writes:
+        assert null_writes == 0 and sink_writes > 0
+
+
 @pytest.mark.parametrize("looped", [False, True])
 def test_portable_fp16_kv_config(tmp_path, looped):
     """Only SM12 Inkling2 accepts FP16 KV with a BF16 model."""

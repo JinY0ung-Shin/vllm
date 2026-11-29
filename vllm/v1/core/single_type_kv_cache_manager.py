@@ -70,6 +70,15 @@ class SingleTypeKVCacheManager(ABC):
     # Keep this group's longer prefix until external cache lookup completes.
     retains_longer_hit: bool = False
 
+    # Whether the worker redirects the rows its kernels write to this manager's
+    # null block-table entries into the pool's write-sink block
+    # (`WRITE_SINK_BLOCK_ID`), which the pool then never hands out.
+    uses_write_sink: ClassVar[bool] = False
+
+    # Whether allocations need the request's reachable prefix-cache boundaries
+    # (see `set_reachable_boundaries`).
+    needs_reachable_boundaries: bool = False
+
     @classmethod
     def config(cls, **params: Any) -> ManagerConfig:
         """This manager's policy with `Params(**params)`."""
@@ -282,6 +291,15 @@ class SingleTypeKVCacheManager(ABC):
 
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
         """Return a reservation, or None to use the allocation-based admission check."""
+        return None
+
+    def set_reachable_boundaries(
+        self, request_id: str, boundaries: Sequence[int]
+    ) -> None:
+        """Record the token positions whose prefix-cache tail `cache_blocks` keeps
+        under sparse retention (`replay_boundaries` and the shared-prefix
+        junction), before the request's prefill allocations. Only called when
+        `needs_reachable_boundaries`."""
         return None
 
     def get_num_blocks_to_allocate(
@@ -1349,7 +1367,56 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         return max(0, num_computed_tokens - self.num_retained_tokens)
 
 
-class DFlashSlidingWindowManager(SlidingWindowManager):
+class _TailSlidingWindowManager(SlidingWindowManager):
+    """Sliding window whose allocations back only some blocks, leaving null runs
+    below backed ones: frees scan past those runs, and admission reserves at
+    most the request span or the subclass's `max_admission_blocks`."""
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        # req_id -> length of the block-table prefix known to be all null.
+        self._num_null_prefix_blocks: dict[str, int] = {}
+
+    def _remove_blocks_in_range(
+        self,
+        request_id: str,
+        first_block: int,
+        last_block: int,
+    ) -> None:
+        # Earlier chunks' tails sit above null runs, so unlike the base scan
+        # this one cannot stop at the first null block.
+        assert first_block == 0
+        blocks = self.req_to_blocks.get(request_id)
+        if blocks is None:
+            return
+        last_block = min(last_block, len(blocks))
+        start = self._num_null_prefix_blocks.get(request_id, 0)
+        freed: list[KVCacheBlock] = []
+        for i in range(last_block - 1, start - 1, -1):
+            if not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        if freed:
+            self.block_pool.free_blocks(freed)
+        self._num_null_prefix_blocks[request_id] = max(start, last_block)
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._num_null_prefix_blocks.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
+
+    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
+        # The request span bounds short prompts; in-flight tails bound long ones.
+        assert self.max_admission_blocks_per_request is not None
+        blocks = self.req_to_blocks.get(request_id, ())
+        start = self._num_null_prefix_blocks.get(request_id, 0)
+        num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
+        num_required_blocks = min(
+            cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
+        )
+        return max(num_required_blocks - num_held_blocks, 0)
+
+
+class DFlashSlidingWindowManager(_TailSlidingWindowManager):
     """Regular-attention sliding-window drafter KV read only near the end.
 
     DFlash/DSpark context KV is a per-position projection of the target's
@@ -1420,50 +1487,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         params = self.manager_config.params
         assert isinstance(params, DFlashSlidingWindowManager.Params)
         self.tail_tokens = params.tail_tokens
-        # req_id -> length of the block-table prefix known to be all null.
-        self._num_null_prefix_blocks: dict[str, int] = {}
-
-    def _remove_blocks_in_range(
-        self,
-        request_id: str,
-        first_block: int,
-        last_block: int,
-    ) -> None:
-        # Earlier chunks' tails sit above null runs, so unlike the base scan
-        # this one cannot stop at the first null block.
-        assert first_block == 0
-        blocks = self.req_to_blocks.get(request_id)
-        if blocks is None:
-            return
-        last_block = min(last_block, len(blocks))
-        start = self._num_null_prefix_blocks.get(request_id, 0)
-        freed: list[KVCacheBlock] = []
-        for i in range(last_block - 1, start - 1, -1):
-            if not blocks[i].is_null:
-                freed.append(blocks[i])
-                blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
-        self._num_null_prefix_blocks[request_id] = max(start, last_block)
-
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        self._num_null_prefix_blocks.pop(request_id, None)
-        return super().pop_blocks_for_free(request_id)
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
-
-    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
-        # The request span bounds short prompts; in-flight tails bound long ones.
-        assert self.max_admission_blocks_per_request is not None
-        blocks = self.req_to_blocks.get(request_id, ())
-        start = self._num_null_prefix_blocks.get(request_id, 0)
-        num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
-        num_required_blocks = min(
-            cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
-        )
-        return max(num_required_blocks - num_held_blocks, 0)
 
     @classmethod
     def find_longest_cache_hit(
@@ -1553,6 +1580,243 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
             ):
                 mask[j - start_block] = True
         return mask
+
+
+class ConvWindowManager(_TailSlidingWindowManager):
+    """Short-convolution state stored as per-token rows in a sliding window that
+    kernels read only below each step's first token (the taps of tokens inside
+    a step come from the step's own input), e.g. Inkling's conv streams.
+
+    An allocation for target tokens up to `T` backs only the blocks a later
+    read can reach: those overlapping `[T - tail_tokens, T)` (the next step
+    starts at most `num_speculative_tokens * max_in_flight_steps` rejected
+    drafts below `T` and reads `sliding_window - 1` rows below its start) and,
+    with `cache_checkpoints`, the window below every boundary `cache_blocks`
+    may cache, so a prefix hit never reads an unwritten row. Other blocks stay
+    null; the worker redirects the rows its kernels write there into the
+    write-sink block. Drafters do not read the state, so lookahead slots are
+    not backed. A KV-connector load backs the window below the loaded tokens
+    like plain sliding window. Frees and hits work as for plain sliding window.
+    """
+
+    @dataclass(frozen=True, slots=True)
+    class Params(SlidingWindowManager.Params):
+        num_speculative_tokens: int = 0
+        """Drafts each step verifies; `T` counts them before acceptance."""
+        max_in_flight_steps: int = 1
+        cache_checkpoints: bool = False
+        """Back the window below the prefix-cache checkpoints: each request's
+        reachable boundaries (see `set_reachable_boundaries`) and the periodic
+        ones of `checkpoint_interval`."""
+        checkpoint_interval: int | None = 0
+        """Tokens between periodic checkpoints, as
+        `CacheConfig.prefix_cache_retention_interval`: 0 for none, None for
+        every hit-alignment boundary."""
+
+        @property
+        def tail_tokens(self) -> int:
+            """Tokens below `T` the next step can read: the window below its
+            start, which the in-flight steps' rejected drafts can lower."""
+            return (
+                self.sliding_window
+                - 1
+                + self.extra_retained_tokens
+                + self.num_speculative_tokens * self.max_in_flight_steps
+            )
+
+    uses_write_sink: ClassVar[bool] = True
+
+    # `replay_boundaries` and the shared-prefix junction.
+    _MAX_REACHABLE_BOUNDARIES: Final = 3
+
+    @classmethod
+    def max_admission_blocks(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        max_in_flight_tokens: int,
+        max_model_len: int,
+    ) -> int | None:
+        # The tail of the last processed step (holding the window below the
+        # processed tokens), one tail per step in flight, and the checkpoints
+        # within the retained span.
+        params = config.params
+        assert isinstance(params, ConvWindowManager.Params)
+        window_blocks = super().max_admission_blocks(
+            config, block_size, max_in_flight_tokens, max_model_len
+        )
+        assert window_blocks is not None
+        if params.cache_checkpoints and params.checkpoint_interval is None:
+            # The hit alignment, which spaces dense checkpoints, is unknown here.
+            return window_blocks
+        tail_blocks = cdiv(params.tail_tokens, block_size) + 1
+        num_blocks = (params.max_in_flight_steps + 1) * tail_blocks
+        if params.cache_checkpoints:
+            num_checkpoints = cls._MAX_REACHABLE_BOUNDARIES
+            if params.checkpoint_interval:
+                span = (
+                    params.sliding_window
+                    - 1
+                    + params.extra_retained_tokens
+                    + max_in_flight_tokens
+                )
+                num_checkpoints += span // params.checkpoint_interval + 1
+            num_blocks += num_checkpoints * cdiv(params.sliding_window - 1, block_size)
+        return min(window_blocks, num_blocks)
+
+    @classmethod
+    def max_allocated_blocks_per_request(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+    ) -> int:
+        # Plus the write-sink block the pool holds back.
+        return (
+            super().max_allocated_blocks_per_request(
+                config, block_size, dcp_sharded, vllm_config
+            )
+            + 1
+        )
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        params = self.manager_config.params
+        assert isinstance(params, ConvWindowManager.Params)
+        self.tail_tokens = params.tail_tokens
+        self.checkpoint_interval = params.checkpoint_interval
+        self.cache_checkpoints = params.cache_checkpoints and self.enable_caching
+        self.needs_reachable_boundaries = self.cache_checkpoints
+        # Blocks of the window below a checkpoint.
+        self._num_checkpoint_blocks = cdiv(params.sliding_window - 1, self.block_size)
+        self._reachable_boundaries: dict[str, Sequence[int]] = {}
+
+    def set_reachable_boundaries(
+        self, request_id: str, boundaries: Sequence[int]
+    ) -> None:
+        self._reachable_boundaries[request_id] = boundaries
+
+    def _checkpoint_blocks(self, request_id: str, start: int, stop: int) -> set[int]:
+        """The blocks in `[start, stop)` of a checkpoint's window."""
+        if not self.cache_checkpoints or start >= stop:
+            return set()
+        block_size = self.block_size
+        need = self._num_checkpoint_blocks
+        alignment = self.cache_hit_alignment_tokens
+        if alignment % block_size:
+            # `reachable_block_mask` caches every block then.
+            return set(range(start, stop))
+        ends: list[int] = [
+            boundary // alignment * alignment // block_size
+            for boundary in self._reachable_boundaries.get(request_id, ())
+        ]
+        interval = (
+            alignment if self.checkpoint_interval is None else self.checkpoint_interval
+        )
+        if interval:
+            interval_blocks = interval // block_size
+            if interval_blocks <= need:
+                return set(range(start, stop))
+            # Checkpoint windows reaching into [start, stop) end in
+            # (start, stop - 1 + need].
+            first = start // interval_blocks + 1
+            last = (stop - 1 + need) // interval_blocks
+            ends.extend(m * interval_blocks for m in range(first, last + 1))
+        blocks: set[int] = set()
+        for end in ends:
+            blocks.update(range(max(end - need, start), min(end, stop)))
+        return blocks
+
+    def _new_block_mask(
+        self, request_id: str, start: int, num_tokens: int
+    ) -> list[bool]:
+        """Whether an allocation for target tokens up to `num_tokens` backs each
+        of the blocks from `start` on."""
+        end = cdiv(num_tokens, self.block_size)
+        tail_start = max(num_tokens - self.tail_tokens, 0) // self.block_size
+        mask = [i >= tail_start for i in range(start, end)]
+        for i in self._checkpoint_blocks(request_id, start, min(tail_start, end)):
+            mask[i - start] = True
+        return mask
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        if apply_admission_cap:
+            return super().get_num_blocks_to_allocate(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=True,
+                prefill_end=prefill_end,
+            )
+        num_tokens = min(num_tokens, num_tokens_main_model)
+        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        if request_id in self.num_cached_block:
+            # Fast-path: a running request won't have any new prefix-cache hits.
+            assert len(new_computed_blocks) == 0
+            return sum(self._new_block_mask(request_id, num_req_blocks, num_tokens))
+
+        # Mirrors add_local_computed_blocks, allocate_external_computed_blocks
+        # (plain sliding window) and allocate_new_blocks.
+        assert not self._has_partial_local_hit(
+            new_computed_blocks, num_local_computed_tokens
+        )
+        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
+        num_skipped_blocks = num_skipped_tokens // self.block_size
+        start = max(num_skipped_blocks, len(new_computed_blocks) + num_req_blocks)
+        num_external_tokens = total_computed_tokens - num_local_computed_tokens
+        if num_skipped_tokens > 0:
+            num_external_tokens = min(
+                total_computed_tokens - num_skipped_tokens, num_external_tokens
+            )
+        num_external_blocks = 0
+        if num_external_tokens > 0:
+            num_computed_blocks = cdiv(total_computed_tokens, self.block_size)
+            num_external_blocks = max(num_computed_blocks - start, 0)
+            start = max(start, num_computed_blocks)
+        num_skipped_new_computed_blocks = max(0, num_skipped_blocks - num_req_blocks)
+        num_evictable_blocks = self._get_num_evictable_blocks(
+            new_computed_blocks[num_skipped_new_computed_blocks:]
+        )
+        return (
+            num_external_blocks
+            + sum(self._new_block_mask(request_id, start, num_tokens))
+            + num_evictable_blocks
+        )
+
+    def allocate_new_blocks(
+        self, request_id: str, num_tokens: int, num_tokens_main_model: int
+    ) -> list[KVCacheBlock]:
+        assert request_id not in self._partial_hit_reqs
+        req_blocks = self.req_to_blocks[request_id]
+        backed = self._new_block_mask(
+            request_id, len(req_blocks), min(num_tokens, num_tokens_main_model)
+        )
+        new_blocks = self.block_pool.get_new_blocks(sum(backed))
+        if self._record_new_block_ids:
+            self.new_block_ids.extend(b.block_id for b in new_blocks)
+        new_iter = iter(new_blocks)
+        # The nulls are new block-table entries the worker must append too.
+        added = [next(new_iter) if b else self._null_block for b in backed]
+        req_blocks.extend(added)
+        return added
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._reachable_boundaries.pop(request_id, None)
+        return super().pop_blocks_for_free(request_id)
 
 
 class CircularBufferManager(SingleTypeKVCacheManager):

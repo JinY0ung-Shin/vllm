@@ -619,6 +619,13 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
+        # The boundaries all lie within the prompt.
+        if (
+            self.coordinator.needs_reachable_boundaries
+            and total_computed_tokens < request.num_prompt_tokens
+        ):
+            self.coordinator.set_reachable_boundaries(request)
+
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,

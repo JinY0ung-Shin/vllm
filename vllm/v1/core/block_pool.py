@@ -16,6 +16,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
+    WRITE_SINK_BLOCK_ID,
     BlockHash,
     BlockHashWithGroupId,
     ExternalBlockHash,
@@ -123,6 +124,8 @@ class BlockPool:
         metrics_collector: Optional metrics collector for tracking block residency.
         num_hash_lookahead_tokens: Tokens after each block covered by its hash.
         medium: Storage medium reported in KV cache events.
+        reserve_write_sink: Also hold back the write-sink block
+            (`WRITE_SINK_BLOCK_ID`).
 
     """
 
@@ -135,6 +138,7 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        reserve_write_sink: bool = False,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -163,6 +167,12 @@ class BlockPool:
         # avoid freeing it.
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
+        # Blocks never handed out: the null block and the write sink.
+        self.num_reserved_blocks = 1
+        if reserve_write_sink:
+            write_sink = self.free_block_queue.popleft()
+            assert write_sink.block_id == WRITE_SINK_BLOCK_ID
+            self.num_reserved_blocks += 1
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
@@ -883,11 +893,12 @@ class BlockPool:
 
         """
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
+        # The reserved blocks are always marked as used.
+        if num_used_blocks != self.num_reserved_blocks:
             logger.warning(
                 "Failed to reset prefix cache because some "
                 "blocks (%d) are not freed yet",
-                num_used_blocks - 1,
+                num_used_blocks - self.num_reserved_blocks,
             )
             return False
 
@@ -941,8 +952,7 @@ class BlockPool:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        # Subtract 1 to account for null block.
-        total_gpu_blocks = self.num_gpu_blocks - 1
+        total_gpu_blocks = self.num_gpu_blocks - self.num_reserved_blocks
         if not total_gpu_blocks:
             return 0
         return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)

@@ -9,6 +9,7 @@ import torch
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -20,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    ConvWindowManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
@@ -607,6 +609,203 @@ def test_dflash_window_chunk_after_load_backs_only_its_tail(
     blocks = manager.req_to_blocks["r"]
     assert [i for i, b in enumerate(blocks) if not b.is_null] == resident_blocks
     assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
+
+
+def new_conv_window_layer(num_speculative_tokens=1, **params):
+    # A 4-token conv reads the 3 rows below a step; with one draft and one
+    # step in flight, a 4-token tail.
+    return ConvWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+        num_speculative_tokens=num_speculative_tokens,
+        **params,
+    )
+
+
+def new_conv_window_manager(layer, enable_caching=False, scheduler_block_size=4):
+    return layer.manager_cls(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=BlockPool(
+            num_gpu_blocks=256,
+            enable_caching=enable_caching,
+            hash_block_size=4,
+            reserve_write_sink=True,
+        ),
+        enable_caching=enable_caching,
+        kv_cache_group_id=0,
+        scheduler_block_size=scheduler_block_size,
+        max_admission_blocks_per_request=10**9,
+    )
+
+
+def _backed_blocks(manager, request_id="r") -> list[int]:
+    return [i for i, b in enumerate(manager.req_to_blocks[request_id]) if not b.is_null]
+
+
+def _allocate(manager, request_id, num_computed, num_target_tokens, lookahead=0):
+    """Allocate a step like `allocate_slots`; check the predictor's count."""
+    num_tokens = num_target_tokens + lookahead
+    predicted = manager.get_num_blocks_to_allocate(
+        request_id, num_tokens, [], num_computed, num_computed, num_target_tokens
+    )
+    num_free_blocks = manager.block_pool.get_num_free_blocks()
+    manager.allocate_new_blocks(request_id, num_tokens, num_target_tokens)
+    assert num_free_blocks - manager.block_pool.get_num_free_blocks() == predicted
+
+
+def test_conv_window_backs_only_each_steps_tail():
+    """A long chunk backs only the rows a later step reads, not its lookahead
+    slots, and freeing reaches tails above null runs."""
+    manager = new_conv_window_manager(new_conv_window_layer())
+    num_free_blocks = manager.block_pool.get_num_free_blocks()
+    _allocate(manager, "r", 0, 40, lookahead=8)
+    _allocate(manager, "r", 40, 81, lookahead=8)
+    # Tails from (40 - 4) // 4 = 9 and (81 - 4) // 4 = 19; no lookahead block.
+    assert _backed_blocks(manager) == [9, 19, 20]
+    assert len(manager.req_to_blocks["r"]) == cdiv(81, 4)
+    # 81 processed tokens keep the window from token 78 (block 19).
+    manager.remove_skipped_blocks("r", 81)
+    assert _backed_blocks(manager) == [19, 20]
+    assert manager.block_pool.get_num_free_blocks() == num_free_blocks - 2
+    assert manager.get_num_blocks_to_reserve("r", 90) == min(cdiv(90, 4), 10**9) - 2
+
+
+@pytest.mark.parametrize("max_in_flight_steps", [1, 2])
+def test_conv_window_tail_covers_reads_after_rejected_drafts(max_in_flight_steps):
+    """If every draft counted in `T` is rejected, the next step starts
+    `num_speculative_tokens * max_in_flight_steps` tokens lower and reads the
+    3 rows below its start, which must be backed; nothing lower is."""
+    num_speculative_tokens = 3
+    manager = new_conv_window_manager(
+        new_conv_window_layer(num_speculative_tokens, max_in_flight_steps=2)
+        if max_in_flight_steps == 2
+        else new_conv_window_layer(num_speculative_tokens)
+    )
+    for num_target_tokens in range(40, 48):
+        req_id = str(num_target_tokens)
+        manager.allocate_new_blocks(req_id, num_target_tokens, num_target_tokens)
+        first_start = num_target_tokens - num_speculative_tokens * max_in_flight_steps
+        first_read = first_start - 3
+        assert _backed_blocks(manager, req_id) == list(
+            range(first_read // 4, cdiv(num_target_tokens, 4))
+        )
+
+
+@pytest.mark.parametrize(
+    ("num_external_tokens", "num_target_tokens", "backed"),
+    [
+        (40, 40, [9]),  # the 3 rows below the loaded tokens
+        (43, 43, [10]),
+        (43, 60, [10, 14]),  # and the chunk's tail, from token 56
+        (41, 48, [9, 10, 11]),
+    ],
+)
+def test_conv_window_load_backs_the_window_below_loaded_tokens(
+    num_external_tokens, num_target_tokens, backed
+):
+    """The first step after a KV-connector load reads the 3 rows below the
+    loaded tokens, so the load backs them like plain sliding window, and the
+    predictor counts them."""
+    manager = new_conv_window_manager(new_conv_window_layer())
+    num_free_blocks = manager.block_pool.get_num_free_blocks()
+    predicted = manager.get_num_blocks_to_allocate(
+        "r", num_target_tokens, [], num_external_tokens, 0, num_target_tokens
+    )
+    manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+    manager.allocate_external_computed_blocks(
+        "r", 0, num_external_tokens, num_tokens_main_model=num_target_tokens
+    )
+    manager.allocate_new_blocks("r", num_target_tokens, num_target_tokens)
+    assert _backed_blocks(manager) == backed
+    assert num_free_blocks - manager.block_pool.get_num_free_blocks() == predicted
+
+
+@pytest.mark.parametrize(
+    ("enable_caching", "checkpoint_interval", "boundaries", "backed"),
+    [
+        (False, 0, (99, 100), [24]),
+        # The replay boundaries floor to 96: the window is block 23.
+        (True, 0, (99, 100), [23, 24]),
+        # A shared-prefix junction at 50 floors to 48 (block 11).
+        (True, 0, (99, 100, 50), [11, 23, 24]),
+        # Periodic checkpoints every 32 tokens, plus the replay boundaries.
+        (True, 32, (99, 100), [7, 15, 23, 24]),
+        # Dense retention: every 16-token hit alignment boundary.
+        (True, None, (), [3, 7, 11, 15, 19, 23, 24]),
+    ],
+)
+def test_conv_window_backs_the_window_below_cacheable_boundaries(
+    enable_caching, checkpoint_interval, boundaries, backed
+):
+    """With prefix caching, a step also backs the 3 rows below every boundary
+    `cache_blocks` may cache, so a hit there reads written rows."""
+    layer = new_conv_window_layer(
+        cache_checkpoints=True, checkpoint_interval=checkpoint_interval
+    )
+    manager = new_conv_window_manager(
+        layer, enable_caching=enable_caching, scheduler_block_size=16
+    )
+    assert manager.needs_reachable_boundaries == enable_caching
+    manager.set_reachable_boundaries("r", boundaries)
+    _allocate(manager, "r", 0, 100)
+    assert _backed_blocks(manager) == backed
+
+
+@pytest.mark.parametrize("checkpoint_interval", [0, 64])
+@pytest.mark.parametrize("chunks", [[5] * 30, [1] + [37] * 9, [90, 3, 3, 90]])
+def test_conv_window_admission_cap_bounds_held_blocks(chunks, checkpoint_interval):
+    """The cap that sizes the pool and gates admission bounds the blocks a
+    request holds with a step in flight (async scheduling) and checkpoints,
+    and stays below the plain sliding-window bound for long chunks."""
+    num_speculative_tokens = 2
+    layer = new_conv_window_layer(
+        num_speculative_tokens,
+        max_in_flight_steps=2,
+        cache_checkpoints=True,
+        checkpoint_interval=checkpoint_interval,
+    )
+    manager = new_conv_window_manager(
+        layer, enable_caching=True, scheduler_block_size=16
+    )
+    manager.set_reachable_boundaries("r", (sum(chunks) - 1, sum(chunks), 50))
+    num_computed = 0
+    in_flight: list[int] = []
+    max_held = 0
+    for chunk in chunks:
+        manager.remove_skipped_blocks("r", num_computed - sum(in_flight))
+        _allocate(manager, "r", num_computed, num_computed + chunk, lookahead=3)
+        num_computed += chunk
+        in_flight = [chunk]
+        max_held = max(max_held, len(_backed_blocks(manager)))
+    max_in_flight_tokens = 2 * max(chunks)
+    cap = ConvWindowManager.max_admission_blocks(
+        layer.manager_config, 4, max_in_flight_tokens, 1000
+    )
+    swa_cap = SlidingWindowManager.max_admission_blocks(
+        layer.manager_config, 4, max_in_flight_tokens, 1000
+    )
+    assert cap is not None and swa_cap is not None
+    assert max_held <= cap
+    if max(chunks) >= 90:
+        assert cap < swa_cap
+
+
+def test_block_pool_holds_back_the_write_sink():
+    """The write sink is never handed out; prefix-cache resets and usage
+    treat it like the null block."""
+    block_pool = BlockPool(
+        num_gpu_blocks=8,
+        enable_caching=True,
+        hash_block_size=4,
+        reserve_write_sink=True,
+    )
+    assert block_pool.get_num_free_blocks() == 6
+    assert block_pool.get_usage() == 0
+    blocks = block_pool.get_new_blocks(6)
+    assert sorted(b.block_id for b in blocks) == list(range(2, 8))
+    assert block_pool.get_usage() == 1
+    block_pool.free_blocks(blocks)
+    assert block_pool.reset_prefix_cache()
 
 
 def get_chunked_local_attention_manager(

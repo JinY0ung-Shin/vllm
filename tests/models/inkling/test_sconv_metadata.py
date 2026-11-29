@@ -8,6 +8,8 @@ tokens must match the searchsorted-based reference, while CUDA graph padding
 must be initialized to safe zero values.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -79,6 +81,7 @@ def test_sconv_metadata_reuses_padded_static_buffers():
     builder = object.__new__(InklingSconvMetadataBuilder)
     builder.seq_idx_buffer = torch.empty(8, dtype=torch.int32, device=device)
     builder.query_start_buffer = torch.empty(8, dtype=torch.int32, device=device)
+    builder.slot_mapping_buffer = None
 
     class CommonMetadata:
         num_reqs = 1
@@ -124,3 +127,74 @@ def test_sconv_metadata_reuses_padded_static_buffers():
     assert torch.count_nonzero(second.seq_idx[5:]) == 0
     assert torch.count_nonzero(second.query_start[5:]) == 0
     assert torch.all(second.slot_mapping[5:] == -1)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="requires CUDA or XPU",
+)
+def test_sconv_seq_metadata_moves_null_block_slots_to_the_write_sink():
+    """Tail-only conv caches leave the rows nobody reads in null block-table
+    entries: their slots (block 0) move to the write-sink block, so no kernel
+    writes the null block, while real and padding slots are kept."""
+    device = current_platform.device_type
+    block_size = 4
+    query_start_loc = torch.tensor([0, 6, 9], dtype=torch.int32, device=device)
+    slots = torch.tensor(
+        [0, 1, 2, 3, 0, 37, 2, 3, 40, -1, -1], dtype=torch.int64, device=device
+    )
+    seq_idx = torch.empty(11, dtype=torch.int32, device=device)
+    query_start = torch.empty_like(seq_idx)
+    out = torch.full_like(slots, -7)
+    sconv_seq_metadata(
+        query_start_loc,
+        2,
+        9,
+        seq_idx,
+        query_start,
+        11,
+        slot_mapping=slots,
+        slot_mapping_out=out,
+        block_size=block_size,
+        sink_block=1,
+    )
+    assert out.tolist() == [4, 5, 6, 7, 4, 37, 6, 7, 40, -1, -1]
+    assert seq_idx[:9].tolist() == [0] * 6 + [1] * 3
+
+
+@pytest.mark.parametrize("enable_dbo", [False, True])
+def test_conv_state_tail_only_falls_back_under_microbatching(monkeypatch, enable_dbo):
+    """Microbatching splits a request's step across forwards, whose later part
+    reads conv rows a tail-only cache leaves unbacked, so it keeps the
+    sliding-window cache."""
+    import vllm.models.inkling.nvidia.sconv_swa_attn as sconv_swa_attn
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        ConvWindowManager,
+        SlidingWindowManager,
+    )
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(use_ubatching=enable_dbo),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=False, prefix_cache_retention_interval=None
+        ),
+        num_speculative_tokens=0,
+        max_concurrent_batches=1,
+    )
+    monkeypatch.setattr(sconv_swa_attn, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(
+        sconv_swa_attn, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    state = sconv_swa_attn.InklingConvState(
+        num_kv_heads=1,
+        head_dim=8,
+        hidden_size=16,
+        kernel_size=4,
+        prefix="layers.0.conv_state",
+        tail_only=True,
+    )
+    assert state.tail_only is not enable_dbo
+    manager = state.get_kv_cache_config(config).manager_cls
+    assert manager is (SlidingWindowManager if enable_dbo else ConvWindowManager)

@@ -114,6 +114,10 @@ class KVCacheCoordinator(ABC):
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            reserve_write_sink=any(
+                group.manager_cls.uses_write_sink
+                for group in kv_cache_config.kv_cache_groups
+            ),
         )
 
         self.single_type_managers = tuple(
@@ -142,6 +146,25 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+        self._boundary_managers = tuple(
+            manager
+            for manager in self.single_type_managers
+            if manager.needs_reachable_boundaries
+        )
+        self.needs_reachable_boundaries = bool(self._boundary_managers)
+
+    def set_reachable_boundaries(self, request: Request) -> None:
+        """Hand the request's reachable prefix-cache boundaries (those
+        `cache_blocks` keeps under sparse retention) to the managers that back
+        only some blocks."""
+        boundaries: tuple[int, ...] = replay_boundaries(
+            request.num_prompt_tokens,
+            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
+        )
+        if request.shared_prefix_boundary:
+            boundaries = (*boundaries, request.shared_prefix_boundary)
+        for manager in self._boundary_managers:
+            manager.set_reachable_boundaries(request.request_id, boundaries)
 
     def get_num_blocks_to_allocate(
         self,
